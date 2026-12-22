@@ -42,7 +42,7 @@ flowchart TD
     subgraph L3["Layer 3 · Quality Gate & Roles"]
         direction LR
         Roles["roles.json"]
-        Resolve["bifrost-resolve-role<br/>[profiles.*]"]
+        Resolve["bifrost-resolve-role<br/>*.config.toml"]
         Review["Independent Cross-Family Review<br/>worker != critic != prover"]
         Logs["logs.db<br/>Observability"]
         Roles --> Resolve --> Review
@@ -88,7 +88,7 @@ scripts/
   bifrost_health.py         # Local cooldown cache (~/.cache/bifrost/health.json) + logs.db passive ingest (CLI: `bifrost-health`, e.g. `bifrost-health clear <prefix>`)
   probe-models.py           # Live probe for Responses/Anthropic, stream+tools, reasoning.effort (+ --save-health; CLI: `bifrost-probe-models`)
   sync-codex-catalog.py     # Provider-agnostic Codex catalog sync (cooldown health, --notify, --restart-app, context scaling; CLI: `bifrost-sync-codex-catalog`)
-  sync-roles.py             # Syncs ~/.config/bifrost/roles.json -> Codex [profiles.<role>] + headless JSON resolver (`bifrost-sync-roles`, `bifrost-resolve-role`)
+  sync-roles.py             # Syncs ~/.config/bifrost/roles.json -> Codex ~/.codex/<role>.config.toml (0.178+; --legacy-inline for <0.178) + headless JSON resolver (`bifrost-sync-roles`, `bifrost-resolve-role`)
   roles-bench.py            # Zero-exec static 5-task smoke eval + read-only logs.db role observability report (CLI: `bifrost-roles-bench`)
   ai-skills-sync.py         # Multi-user declarative Agent Skills sync (Codex & Claude Code, shared store + opt-in profiles)
   sync-ai-policy.py         # Atomic SSOT sync + --check drift/secret check
@@ -160,7 +160,7 @@ Session pack/restore, redacted Git archives, and cross-agent handoff live in a s
 To avoid mixing plumbing, methodologies, and model churn:
 1. **Layer 1 — Gateway & Tools:** Bifrost config, MCP bridge (`bifrost-models` / `bifrost-mcp-server`), cooldown health cache (`~/.config/bifrost/config.json`, `bifrost-sync-codex-catalog`).
 2. **Layer 2 — Agent Skills:** Vendor-neutral skills (`SKILL.md`, `skills.lock` via `ai-skills-sync`); skills never reference vendor model IDs.
-3. **Layer 3 — Abstract Role Bindings (optional):** `~/.config/bifrost/roles.json` (`schema_version: 1`) maps abstract roles (`scout`, `worker`, `critic`, `auditor`, `architect`, `editor`, `prover`) to current models (keeping distinct families across `worker`, `critic`, and `prover`). Run `bifrost-sync-roles` to generate native Codex `[profiles.<role>]` blocks (`codex exec -p worker`), `bifrost-resolve-role <role>` (or stdin JSON) for headless harness/CI scripts (DeepSeek Harness, SuperAgent, OpenCode), and `role=` in `bifrost-mcp-server`.
+3. **Layer 3 — Abstract Role Bindings (optional):** `~/.config/bifrost/roles.json` (`schema_version: 1`) maps abstract roles (`scout`, `worker`, `critic`, `auditor`, `architect`, `editor`, `prover`) to current models (keeping distinct families across `worker`, `critic`, and `prover`). Run `bifrost-sync-roles` to generate native Codex `~/.codex/<role>.config.toml` profiles (`codex exec -p worker`, or `--legacy-inline` for Codex `<0.178`), `bifrost-resolve-role <role>` (or stdin JSON) for headless harness/CI scripts (DeepSeek Harness, SuperAgent, OpenCode), and `role=` in `bifrost-mcp-server`.
 
 ## v1.0 Stability, Extension Seams, and Kill-Switch
 

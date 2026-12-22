@@ -39,6 +39,8 @@ BIFROST_ROLES_PATH = os.path.expanduser(
     os.environ.get("BIFROST_ROLES_PATH", os.path.join(BIFROST_DIR, "roles.json"))
 )
 DEFAULT_ANTHROPIC_MAX_TOKENS = 16384
+DEFAULT_ANTHROPIC_HIGH_MAX_TOKENS = 24576
+DEFAULT_TIMEOUT_S = 300
 CODEX_BIN = os.path.expanduser(os.environ.get("CODEX_BIN", "~/.local/bin/codex"))
 
 ANTHROPIC_PROVIDERS = {
@@ -369,10 +371,12 @@ def _resolve_target(
     return resolved_model, resolved_eff, r
 
 
-def _default_anthropic_max_tokens(model: str) -> int:
+def _default_anthropic_max_tokens(model: str, reasoning_effort: str | None = None) -> int:
     low = model.lower()
     if "claude-3-" in low or "claude-3." in low or "haiku" in low:
         return 8192
+    if (reasoning_effort or "").strip().lower() in ("high", "xhigh", "max"):
+        return DEFAULT_ANTHROPIC_HIGH_MAX_TOKENS
     return DEFAULT_ANTHROPIC_MAX_TOKENS
 
 
@@ -384,6 +388,7 @@ def _call_anthropic(
     temperature: float | None,
     timeout_s: int,
     role_tag: str | None = None,
+    reasoning_effort: str | None = None,
 ) -> tuple[str, str]:
     sys_parts = [system] if system else []
     anth_msgs = []
@@ -400,7 +405,7 @@ def _call_anthropic(
         if eff_max_tokens <= 0:
             raise ValueError("max_tokens must be a positive integer.")
     else:
-        eff_max_tokens = _default_anthropic_max_tokens(model)
+        eff_max_tokens = _default_anthropic_max_tokens(model, reasoning_effort)
     payload: dict[str, Any] = {
         "model": model,
         "max_tokens": eff_max_tokens,
@@ -532,10 +537,13 @@ def tool_ask_model(args: dict[str, Any]) -> str:
     if not msgs:
         raise ValueError("Provide either 'prompt' or a non-empty 'messages' array.")
     proto = _provider_protocol(model)
-    timeout_s = int(args.get("timeout_s") or 240)
+    timeout_s = int(args.get("timeout_s") or DEFAULT_TIMEOUT_S)
 
     if proto == "anthropic":
-        text, footer = _call_anthropic(model, msgs, args.get("system"), args.get("max_tokens"), args.get("temperature"), timeout_s, role_tag=used_role)
+        text, footer = _call_anthropic(
+            model, msgs, args.get("system"), args.get("max_tokens"), args.get("temperature"), timeout_s,
+            role_tag=used_role, reasoning_effort=effort,
+        )
     elif proto == "chat":
         text, footer = _call_chat(model, msgs, args.get("system"), effort, args.get("max_tokens"), args.get("temperature"), timeout_s, role_tag=used_role)
     else:

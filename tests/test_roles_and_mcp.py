@@ -57,6 +57,25 @@ class TestRolesSync(unittest.TestCase):
             self.assertEqual(parsed["profiles"]["worker"]["model"], "prov-a/fast-1")
             self.assertEqual(parsed["profiles"]["critic"]["model_reasoning_effort"], "high")
 
+            # Codex 0.178+ standalone <role>.config.toml sync + legacy inline block stripping
+            cleaned = sync_roles.strip_legacy_block(updated)
+            self.assertNotIn("[profiles.worker]", cleaned)
+            self.assertIn('model = "prov-a/default"', cleaned)
+
+            dirty, changes = sync_roles.sync_profile_files(roles, root)
+            self.assertTrue(dirty)
+            self.assertEqual(len(changes), 2)
+            worker_cfg = tomllib.loads((root / "worker.config.toml").read_text(encoding="utf-8"))
+            self.assertEqual(worker_cfg["model"], "prov-a/fast-1")
+            # Idempotent on second pass
+            dirty2, _ = sync_roles.sync_profile_files(roles, root)
+            self.assertFalse(dirty2)
+            # Pruning removed role cleans its managed file
+            roles.pop("critic")
+            dirty3, _ = sync_roles.sync_profile_files(roles, root)
+            self.assertTrue(dirty3)
+            self.assertFalse((root / "critic.config.toml").exists())
+
     def test_family_diversity_warning_and_invalid_role_name(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -138,8 +157,11 @@ class TestMcpRolesAndAnthropicTruncation(unittest.TestCase):
 
     def test_anthropic_default_16384_and_partial_truncation_warning(self) -> None:
         self.assertEqual(mcp_server.DEFAULT_ANTHROPIC_MAX_TOKENS, 16384)
-        self.assertEqual(mcp_server._default_anthropic_max_tokens("gw-anthropic/claude-haiku-4-5"), 8192)
-        self.assertEqual(mcp_server._default_anthropic_max_tokens("gw-anthropic/claude-fable-5-2"), 16384)
+        self.assertEqual(mcp_server.DEFAULT_ANTHROPIC_HIGH_MAX_TOKENS, 24576)
+        self.assertEqual(mcp_server.DEFAULT_TIMEOUT_S, 300)
+        self.assertEqual(mcp_server._default_anthropic_max_tokens("gw-anthropic/claude-haiku-4-5", "high"), 8192)
+        self.assertEqual(mcp_server._default_anthropic_max_tokens("gw-anthropic/claude-fable-5-2", "medium"), 16384)
+        self.assertEqual(mcp_server._default_anthropic_max_tokens("gw-anthropic/claude-opus-5-5", "high"), 24576)
         fake_resp = {
             "content": [
                 {"type": "thinking", "thinking": "long internal reasoning"},

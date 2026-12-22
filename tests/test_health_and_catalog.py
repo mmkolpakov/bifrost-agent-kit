@@ -117,6 +117,10 @@ class TestCodexCatalogSync(unittest.TestCase):
         self.assertEqual(entries[0]["slug"], "gw-anthropic/claude-fable-5-2")
         self.assertEqual(entries[0]["context_window"], 1_000_000)
         self.assertEqual(entries[0]["max_context_window"], 1_000_000)
+        # Codex CLI 0.178+ required schema fields
+        self.assertIsInstance(entries[0]["support_verbosity"], bool)
+        self.assertEqual(entries[0]["truncation_policy"], {"mode": "tokens", "limit": 10000})
+        self.assertEqual(entries[0]["experimental_supported_tools"], [])
 
         # --default-context-window caps default while keeping max_context_window at full model capacity
         capped, _ = sync_codex_catalog.build_catalog_entries(
