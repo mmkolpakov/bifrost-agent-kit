@@ -24,6 +24,7 @@ def _load(name: str, filename: str):
 
 sync_roles = _load("sync_roles", "sync-roles.py")
 mcp_server = _load("bifrost_mcp_server", "bifrost-mcp-server.py")
+roles_bench = _load("roles_bench", "roles-bench.py")
 
 
 class TestRolesSync(unittest.TestCase):
@@ -123,6 +124,55 @@ class TestMcpRolesAndAnthropicTruncation(unittest.TestCase):
         with mock.patch.object(mcp_server, "_http_json", return_value=empty_trunc):
             text2, _ = mcp_server._call_anthropic("gw-anthropic/claude-fable-5-2", [{"role": "user", "content": "hi"}], None, 100, None, 30)
             self.assertIn("stop_reason='max_tokens'", text2)
+
+
+class TestRolesBenchAndObservability(unittest.TestCase):
+    def test_static_graders_pass_and_reject(self) -> None:
+        self.assertTrue(
+            roles_bench._grade_json_contract('{"service":"api-edge","port":8443,"tls":true,"replicas":3,"budget_usd":12.5}')
+        )
+        # Markdown fence must fail strict json_contract
+        self.assertFalse(
+            roles_bench._grade_json_contract('```json\n{"service":"api-edge","port":8443,"tls":true,"replicas":3,"budget_usd":12.5}\n```')
+        )
+        self.assertTrue(roles_bench._grade_static_bug('{"bug_lines":[2,5],"categories":["mutable_default","off_by_one"]}'))
+        self.assertFalse(roles_bench._grade_static_bug('{"bug_lines":[1],"categories":["mutable_default"]}'))
+        self.assertTrue(roles_bench._grade_shell_security('{"case_a":"unsafe","case_b":"unsafe","case_c":"safe"}'))
+        self.assertTrue(roles_bench._grade_constraints('{"alloc":{"vm_a":18,"vm_b":10,"host":36}}'))
+        self.assertFalse(roles_bench._grade_constraints('{"alloc":{"vm_a":17,"vm_b":11,"host":36}}'))
+        self.assertTrue(roles_bench._grade_incident_triage('{"root_cause_id":"E402","affected_service":"catalog-sync"}'))
+
+    def test_observability_report_and_bench_log_permissions(self) -> None:
+        import sqlite3, stat
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = root / "logs.db"
+            con = sqlite3.connect(db)
+            con.execute(
+                "CREATE TABLE logs (provider TEXT, model TEXT, status TEXT, stop_reason TEXT, latency REAL, "
+                "prompt_tokens INT, cached_read_tokens INT, completion_tokens INT, cost REAL, user_agent TEXT, timestamp TEXT)"
+            )
+            con.executemany(
+                "INSERT INTO logs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))",
+                [
+                    ("jetapi", "deepseek-v4.1-flash-1214", "success", "stop", 1500.0, 1000, 500, 100, 0.0001, "bifrost-mcp/1.3 role=scout"),
+                    ("jetapi-anthropic", "claude-opus-5-5", "success", "length", 9000.0, 2000, 0, 2500, 0.02, "bifrost-mcp/1.3 role=editor"),
+                ],
+            )
+            con.commit()
+            con.close()
+
+            rep = roles_bench.format_observability_report(db, days=7)
+            self.assertIn("`scout`", rep)
+            self.assertIn("`editor`", rep)
+            # N < 20 -> p95 must be gated to n/a
+            self.assertIn("| n/a |", rep)
+
+            blog = root / "bench_dir" / "bench.jsonl"
+            roles_bench.append_bench_record(blog, {"suite": "v1", "role": "scout", "pass": 5, "total": 5})
+            self.assertEqual(stat.S_IMODE(os.stat(blog.parent).st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(os.stat(blog).st_mode), 0o600)
 
 
 if __name__ == "__main__":

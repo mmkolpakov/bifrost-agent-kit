@@ -53,6 +53,7 @@ scripts/
   probe-models.py           # Live probe for Responses/Anthropic, stream+tools, reasoning.effort (+ --save-health)
   sync-codex-catalog.py     # Provider-agnostic Codex catalog sync (TTL health, --notify, --restart-app, context scaling)
   sync-roles.py             # Syncs ~/.config/bifrost/roles.json -> Codex [profiles.<role>] with family-diversity check
+  roles-bench.py            # Zero-exec static 5-task smoke benchmark + read-only logs.db role observability report
   ai-skills-sync.py         # Multi-user declarative Agent Skills sync (Codex & Claude Code, shared store + opt-in profiles)
   sync-ai-policy.py         # Atomic SSOT sync + --check drift/secret check
   doctor.py                 # Permissions, service, HTTP, governance, and 7-day cache check

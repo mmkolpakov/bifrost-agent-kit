@@ -6,13 +6,17 @@ from __future__ import annotations
 import concurrent.futures
 import json
 import os
+import re
 import sqlite3
+import statistics
 import subprocess
 import sys
 import time
 import urllib.error
 import urllib.request
 from typing import Any
+
+_ROLE_UA_RE = re.compile(r"\brole=([A-Za-z0-9_-]+)\b")
 
 BIFROST_BASE_URL = os.environ.get("BIFROST_BASE_URL", "http://127.0.0.1:8088").rstrip("/")
 BIFROST_DIR = os.path.join(
@@ -379,6 +383,7 @@ def _call_anthropic(
     max_tokens: int | None,
     temperature: float | None,
     timeout_s: int,
+    role_tag: str | None = None,
 ) -> tuple[str, str]:
     sys_parts = [system] if system else []
     anth_msgs = []
@@ -407,8 +412,9 @@ def _call_anthropic(
         payload["temperature"] = float(temperature)
 
     url = f"{BIFROST_BASE_URL}/anthropic/v1/messages"
+    ua = f"bifrost-mcp/{SERVER_VERSION} role={role_tag or 'direct'}"
     t0 = time.monotonic()
-    resp = _http_json("POST", url, body=payload, headers={"anthropic-version": "2023-06-01"}, timeout_s=timeout_s)
+    resp = _http_json("POST", url, body=payload, headers={"anthropic-version": "2023-06-01", "User-Agent": ua}, timeout_s=timeout_s)
     ms = int((time.monotonic() - t0) * 1000)
 
     stop = resp.get("stop_reason") or ""
@@ -441,6 +447,7 @@ def _call_chat(
     max_tokens: int | None,
     temperature: float | None,
     timeout_s: int,
+    role_tag: str | None = None,
 ) -> tuple[str, str]:
     chat_msgs = ([{"role": "system", "content": system}] if system else []) + msgs
     payload: dict[str, Any] = {"model": model, "messages": chat_msgs}
@@ -452,8 +459,9 @@ def _call_chat(
         payload["reasoning_effort"] = reasoning_effort
 
     url = f"{BIFROST_BASE_URL}/openai/v1/chat/completions"
+    ua = f"bifrost-mcp/{SERVER_VERSION} role={role_tag or 'direct'}"
     t0 = time.monotonic()
-    resp = _http_json("POST", url, body=payload, timeout_s=timeout_s)
+    resp = _http_json("POST", url, body=payload, headers={"User-Agent": ua}, timeout_s=timeout_s)
     ms = int((time.monotonic() - t0) * 1000)
     choices = resp.get("choices") or []
     text = _extract_text_blocks((choices[0].get("message") or {}).get("content")) if choices else ""
@@ -471,6 +479,7 @@ def _call_responses(
     max_tokens: int | None,
     temperature: float | None,
     timeout_s: int,
+    role_tag: str | None = None,
 ) -> tuple[str, str]:
     sys_parts = [system] if system else []
     non_sys = []
@@ -496,8 +505,9 @@ def _call_responses(
         payload["reasoning"] = {"effort": reasoning_effort}
 
     url = f"{BIFROST_BASE_URL}/openai/v1/responses"
+    ua = f"bifrost-mcp/{SERVER_VERSION} role={role_tag or 'direct'}"
     t0 = time.monotonic()
-    resp = _http_json("POST", url, body=payload, timeout_s=timeout_s)
+    resp = _http_json("POST", url, body=payload, headers={"User-Agent": ua}, timeout_s=timeout_s)
     ms = int((time.monotonic() - t0) * 1000)
 
     if isinstance(resp.get("output_text"), str) and resp["output_text"]:
@@ -525,11 +535,11 @@ def tool_ask_model(args: dict[str, Any]) -> str:
     timeout_s = int(args.get("timeout_s") or 180)
 
     if proto == "anthropic":
-        text, footer = _call_anthropic(model, msgs, args.get("system"), args.get("max_tokens"), args.get("temperature"), timeout_s)
+        text, footer = _call_anthropic(model, msgs, args.get("system"), args.get("max_tokens"), args.get("temperature"), timeout_s, role_tag=used_role)
     elif proto == "chat":
-        text, footer = _call_chat(model, msgs, args.get("system"), effort, args.get("max_tokens"), args.get("temperature"), timeout_s)
+        text, footer = _call_chat(model, msgs, args.get("system"), effort, args.get("max_tokens"), args.get("temperature"), timeout_s, role_tag=used_role)
     else:
-        text, footer = _call_responses(model, args.get("prompt"), msgs, args.get("system"), effort, args.get("max_tokens"), args.get("temperature"), timeout_s)
+        text, footer = _call_responses(model, args.get("prompt"), msgs, args.get("system"), effort, args.get("max_tokens"), args.get("temperature"), timeout_s, role_tag=used_role)
     if used_role:
         footer = f"[role={used_role}] {footer}"
     return f"{text.strip() if text else '(empty response)'}\n\n{footer}"
@@ -668,6 +678,30 @@ def tool_bifrost_status(args: dict[str, Any]) -> str:
             lines.append(f"  - {prov}/{mod}: calls={cnt}, in={ptok:,}, cached={ctok:,} ({cp:.1f}%), out={otok:,}, cost=${float(cost):.4f}")
         if not rows:
             lines.append("  (no requests in window)")
+
+        with _ro_sqlite_connect(BIFROST_LOGS_DB) as conn:
+            rrows = conn.execute(
+                "SELECT user_agent, status, stop_reason, latency, prompt_tokens, cached_read_tokens, cost "
+                "FROM logs WHERE user_agent LIKE '%role=%' AND timestamp >= datetime('now', ?)",
+                (f"-{days} days",),
+            ).fetchall()
+        by_role: dict[str, list[tuple]] = {}
+        for rr in rrows or []:
+            m = _ROLE_UA_RE.search(str(rr[0] or ""))
+            if m:
+                by_role.setdefault(m.group(1), []).append(rr)
+        if by_role:
+            lines.extend(["", f"Role Observability (last {days} day(s)):"])
+            for rname, items in sorted(by_role.items(), key=lambda kv: -len(kv[1])):
+                errs = sum(1 for x in items if str(x[1]).lower() != "success")
+                truncs = sum(1 for x in items if str(x[2]).lower() in ("length", "max_tokens"))
+                lats = [float(x[3] or 0) / 1000.0 for x in items if x[3] is not None]
+                p50 = f"{statistics.median(lats):.1f}s" if lats else "-"
+                pt = sum(int(x[4] or 0) for x in items)
+                ct = sum(int(x[5] or 0) for x in items)
+                cp = (ct / pt * 100.0) if pt > 0 else 0.0
+                rcost = sum(float(x[6] or 0.0) for x in items)
+                lines.append(f"  - role={rname}: calls={len(items)}, err={errs}, trunc={truncs}, cache={cp:.0f}%, p50={p50}, cost=${rcost:.4f}")
     except Exception as exc:
         lines.append(f"  ERROR: {exc}")
     return "\n".join(lines)
