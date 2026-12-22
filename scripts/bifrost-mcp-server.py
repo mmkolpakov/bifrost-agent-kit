@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import base64
 import concurrent.futures
 import json
 import os
@@ -41,6 +42,9 @@ BIFROST_ROLES_PATH = os.path.expanduser(
 DEFAULT_ANTHROPIC_MAX_TOKENS = 16384
 DEFAULT_ANTHROPIC_HIGH_MAX_TOKENS = 24576
 DEFAULT_TIMEOUT_S = 300
+MAX_IMAGES_PER_CALL = 8
+MAX_IMAGE_BYTES = 10 * 1024 * 1024
+MAX_TOTAL_IMAGE_BYTES = 25 * 1024 * 1024
 CODEX_BIN = os.path.expanduser(os.environ.get("CODEX_BIN", "~/.local/bin/codex"))
 
 ANTHROPIC_PROVIDERS = {
@@ -55,7 +59,7 @@ CHAT_PROVIDERS = {
 }
 
 SERVER_NAME = "bifrost-models"
-SERVER_VERSION = "1.3.0"
+SERVER_VERSION = "1.4.0"
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
 
 DEFAULT_SERVER_INSTRUCTIONS = (
@@ -105,17 +109,23 @@ TOOLS: list[dict[str, Any]] = [
                     },
                 },
                 "system": {"type": "string"},
+                "images": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "maxItems": MAX_IMAGES_PER_CALL,
+                    "description": "Optional list of local image file paths (PNG/JPEG/WEBP/GIF) to attach to the last user turn.",
+                },
                 "reasoning_effort": {"type": "string", "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max"]},
                 "max_tokens": {"type": "integer"},
                 "temperature": {"type": "number"},
-                "timeout_s": {"type": "integer", "default": 240},
+                "timeout_s": {"type": "integer", "default": DEFAULT_TIMEOUT_S},
             },
             "additionalProperties": False,
         },
     },
     {
         "name": "compare_models",
-        "description": "Query 2 to 6 Bifrost models or abstract roles in parallel on the same prompt and return responses side by side.",
+        "description": "Query 2 to 6 Bifrost models or abstract roles in parallel on the same prompt (and optional images) and return responses side by side.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -123,9 +133,15 @@ TOOLS: list[dict[str, Any]] = [
                 "roles": {"type": "array", "items": {"type": "string"}, "minItems": 2, "maxItems": 6, "description": "Abstract role names from ~/.config/bifrost/roles.json (alternative to 'models')."},
                 "prompt": {"type": "string"},
                 "system": {"type": "string"},
+                "images": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "maxItems": MAX_IMAGES_PER_CALL,
+                    "description": "Optional list of local image file paths (PNG/JPEG/WEBP/GIF) attached to each model call.",
+                },
                 "reasoning_effort": {"type": "string", "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max"]},
                 "max_tokens": {"type": "integer"},
-                "timeout_s": {"type": "integer", "default": 240},
+                "timeout_s": {"type": "integer", "default": DEFAULT_TIMEOUT_S},
             },
             "required": ["prompt"],
             "additionalProperties": False,
@@ -143,7 +159,7 @@ TOOLS: list[dict[str, Any]] = [
                 "workdir": {"type": "string"},
                 "sandbox": {"type": "string", "enum": ["read-only", "workspace-write"], "default": "read-only"},
                 "reasoning_effort": {"type": "string", "enum": ["low", "medium", "high", "xhigh", "max"]},
-                "timeout_s": {"type": "integer", "default": 240},
+                "timeout_s": {"type": "integer", "default": DEFAULT_TIMEOUT_S},
             },
             "required": ["prompt"],
             "additionalProperties": False,
@@ -371,6 +387,51 @@ def _resolve_target(
     return resolved_model, resolved_eff, r
 
 
+def _detect_image_mime(raw: bytes) -> str | None:
+    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if raw.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return "image/webp"
+    if raw.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    return None
+
+
+def _load_images(image_paths: list[str] | None) -> list[tuple[str, str]]:
+    """Validate and base64-encode local PNG/JPEG/WEBP/GIF files -> [(media_type, b64)]."""
+    if not image_paths:
+        return []
+    if not isinstance(image_paths, list):
+        raise ValueError("'images' must be a list of local image file paths.")
+    if len(image_paths) > MAX_IMAGES_PER_CALL:
+        raise ValueError(f"Too many images ({len(image_paths)}); maximum is {MAX_IMAGES_PER_CALL}.")
+    loaded: list[tuple[str, str]] = []
+    total_bytes = 0
+    for raw_path in image_paths:
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            raise ValueError("Each entry in 'images' must be a non-empty file path string.")
+        path = os.path.abspath(os.path.expanduser(raw_path.strip()))
+        if not os.path.isfile(path):
+            raise FileNotFoundError(f"Image file not found: {path}")
+        size = os.path.getsize(path)
+        if size <= 0:
+            raise ValueError(f"Image file is empty: {path}")
+        if size > MAX_IMAGE_BYTES:
+            raise ValueError(f"Image exceeds {MAX_IMAGE_BYTES // (1024 * 1024)} MiB limit: {path} ({size} bytes)")
+        total_bytes += size
+        if total_bytes > MAX_TOTAL_IMAGE_BYTES:
+            raise ValueError(f"Total image payload exceeds {MAX_TOTAL_IMAGE_BYTES // (1024 * 1024)} MiB limit.")
+        with open(path, "rb") as fh:
+            data = fh.read()
+        mime = _detect_image_mime(data)
+        if not mime:
+            raise ValueError(f"Unsupported or corrupt image format (expected PNG/JPEG/WEBP/GIF): {path}")
+        loaded.append((mime, base64.b64encode(data).decode("ascii")))
+    return loaded
+
+
 def _default_anthropic_max_tokens(model: str, reasoning_effort: str | None = None) -> int:
     low = model.lower()
     if "claude-3-" in low or "claude-3." in low or "haiku" in low:
@@ -389,9 +450,10 @@ def _call_anthropic(
     timeout_s: int,
     role_tag: str | None = None,
     reasoning_effort: str | None = None,
+    images: list[tuple[str, str]] | None = None,
 ) -> tuple[str, str]:
     sys_parts = [system] if system else []
-    anth_msgs = []
+    anth_msgs: list[dict[str, Any]] = []
     for m in msgs:
         if m["role"] == "system":
             sys_parts.append(m["content"])
@@ -399,6 +461,16 @@ def _call_anthropic(
             anth_msgs.append({"role": m["role"], "content": m["content"]})
     if not anth_msgs:
         raise ValueError("Anthropic Messages requires at least one non-system message.")
+    if images:
+        target_idx = next((i for i in range(len(anth_msgs) - 1, -1, -1) if anth_msgs[i]["role"] == "user"), None)
+        if target_idx is None:
+            raise ValueError("Attaching images requires at least one user message.")
+        blocks: list[dict[str, Any]] = [
+            {"type": "image", "source": {"type": "base64", "media_type": mime, "data": b64}}
+            for mime, b64 in images
+        ]
+        blocks.append({"type": "text", "text": str(anth_msgs[target_idx]["content"])})
+        anth_msgs[target_idx] = {"role": "user", "content": blocks}
 
     if max_tokens is not None:
         eff_max_tokens = int(max_tokens)
@@ -453,8 +525,19 @@ def _call_chat(
     temperature: float | None,
     timeout_s: int,
     role_tag: str | None = None,
+    images: list[tuple[str, str]] | None = None,
 ) -> tuple[str, str]:
-    chat_msgs = ([{"role": "system", "content": system}] if system else []) + msgs
+    chat_msgs: list[dict[str, Any]] = ([{"role": "system", "content": system}] if system else []) + [dict(m) for m in msgs]
+    if images:
+        target_idx = next((i for i in range(len(chat_msgs) - 1, -1, -1) if chat_msgs[i]["role"] == "user"), None)
+        if target_idx is None:
+            raise ValueError("Attaching images requires at least one user message.")
+        parts: list[dict[str, Any]] = [{"type": "text", "text": str(chat_msgs[target_idx]["content"])}]
+        parts.extend(
+            {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}}
+            for mime, b64 in images
+        )
+        chat_msgs[target_idx] = {"role": "user", "content": parts}
     payload: dict[str, Any] = {"model": model, "messages": chat_msgs}
     if max_tokens is not None:
         payload["max_tokens"] = int(max_tokens)
@@ -485,17 +568,29 @@ def _call_responses(
     temperature: float | None,
     timeout_s: int,
     role_tag: str | None = None,
+    images: list[tuple[str, str]] | None = None,
 ) -> tuple[str, str]:
     sys_parts = [system] if system else []
-    non_sys = []
+    non_sys: list[dict[str, Any]] = []
     for m in msgs:
         if m["role"] == "system":
             sys_parts.append(m["content"])
         else:
-            non_sys.append(m)
+            non_sys.append({"role": m["role"], "content": m["content"]})
 
-    if len(non_sys) == 1 and non_sys[0]["role"] == "user" and not (prompt is None and len(msgs) > 1):
-        input_val: Any = non_sys[0]["content"]
+    if images:
+        target_idx = next((i for i in range(len(non_sys) - 1, -1, -1) if non_sys[i]["role"] == "user"), None)
+        if target_idx is None:
+            raise ValueError("Attaching images requires at least one user message.")
+        parts: list[dict[str, Any]] = [{"type": "input_text", "text": str(non_sys[target_idx]["content"])}]
+        parts.extend(
+            {"type": "input_image", "image_url": f"data:{mime};base64,{b64}"}
+            for mime, b64 in images
+        )
+        non_sys[target_idx] = {"role": "user", "content": parts}
+        input_val: Any = non_sys
+    elif len(non_sys) == 1 and non_sys[0]["role"] == "user" and not (prompt is None and len(msgs) > 1):
+        input_val = non_sys[0]["content"]
     else:
         input_val = non_sys if non_sys else (prompt or "")
 
@@ -536,18 +631,25 @@ def tool_ask_model(args: dict[str, Any]) -> str:
     msgs = _normalize_messages(args.get("prompt"), args.get("messages"))
     if not msgs:
         raise ValueError("Provide either 'prompt' or a non-empty 'messages' array.")
+    images = _load_images(args.get("images"))
     proto = _provider_protocol(model)
     timeout_s = int(args.get("timeout_s") or DEFAULT_TIMEOUT_S)
 
     if proto == "anthropic":
         text, footer = _call_anthropic(
             model, msgs, args.get("system"), args.get("max_tokens"), args.get("temperature"), timeout_s,
-            role_tag=used_role, reasoning_effort=effort,
+            role_tag=used_role, reasoning_effort=effort, images=images,
         )
     elif proto == "chat":
-        text, footer = _call_chat(model, msgs, args.get("system"), effort, args.get("max_tokens"), args.get("temperature"), timeout_s, role_tag=used_role)
+        text, footer = _call_chat(
+            model, msgs, args.get("system"), effort, args.get("max_tokens"), args.get("temperature"), timeout_s,
+            role_tag=used_role, images=images,
+        )
     else:
-        text, footer = _call_responses(model, args.get("prompt"), msgs, args.get("system"), effort, args.get("max_tokens"), args.get("temperature"), timeout_s, role_tag=used_role)
+        text, footer = _call_responses(
+            model, args.get("prompt"), msgs, args.get("system"), effort, args.get("max_tokens"), args.get("temperature"), timeout_s,
+            role_tag=used_role, images=images,
+        )
     if used_role:
         footer = f"[role={used_role}] {footer}"
     return f"{text.strip() if text else '(empty response)'}\n\n{footer}"
@@ -579,9 +681,10 @@ def tool_compare_models(args: dict[str, Any]) -> str:
     shared = {
         "prompt": prompt,
         "system": args.get("system"),
+        "images": args.get("images"),
         "reasoning_effort": args.get("reasoning_effort"),
         "max_tokens": args.get("max_tokens"),
-        "timeout_s": int(args.get("timeout_s") or 240),
+        "timeout_s": int(args.get("timeout_s") or DEFAULT_TIMEOUT_S),
     }
 
     def _run_one(extra: dict[str, Any]) -> str:
@@ -607,7 +710,7 @@ def tool_run_codex_task(args: dict[str, Any]) -> str:
     sandbox = str(args.get("sandbox") or "read-only")
     if sandbox not in ("read-only", "workspace-write"):
         raise ValueError("sandbox must be 'read-only' or 'workspace-write'")
-    timeout_s = int(args.get("timeout_s") or 240)
+    timeout_s = int(args.get("timeout_s") or DEFAULT_TIMEOUT_S)
     if not os.path.isfile(CODEX_BIN) or not os.access(CODEX_BIN, os.X_OK):
         raise FileNotFoundError(f"Codex executable not found: {CODEX_BIN}")
 

@@ -84,7 +84,7 @@ clients/
   antigravity/              # mcp_config.json snippet
   claude-code/              # settings.json snippet
 scripts/
-  bifrost-mcp-server.py     # Stdio MCP server (registered as `bifrost-models`; list_models, ask_model, compare_models, run_codex_task, bifrost_status; supports role=)
+  bifrost-mcp-server.py     # Stdio MCP server (registered as `bifrost-models`; list_models, ask_model, compare_models, run_codex_task, bifrost_status; supports role= and images=[...])
   bifrost_health.py         # Local cooldown cache (~/.cache/bifrost/health.json) + logs.db passive ingest (CLI: `bifrost-health`, e.g. `bifrost-health clear <prefix>`)
   probe-models.py           # Live probe for Responses/Anthropic, stream+tools, reasoning.effort (+ --save-health; CLI: `bifrost-probe-models`)
   sync-codex-catalog.py     # Provider-agnostic Codex catalog sync (cooldown health, --notify, --restart-app, context scaling; CLI: `bifrost-sync-codex-catalog`)

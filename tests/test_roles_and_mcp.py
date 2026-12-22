@@ -183,6 +183,52 @@ class TestMcpRolesAndAnthropicTruncation(unittest.TestCase):
             text2, _ = mcp_server._call_anthropic("gw-anthropic/claude-fable-5-2", [{"role": "user", "content": "hi"}], None, 100, None, 30)
             self.assertIn("stop_reason='max_tokens'", text2)
 
+    def test_multimodal_images_across_protocols_and_validation(self) -> None:
+        png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+        with tempfile.TemporaryDirectory() as tmp:
+            img = Path(tmp) / "sheet.png"
+            img.write_bytes(png_bytes)
+            bad = Path(tmp) / "not_an_img.txt"
+            bad.write_text("hello world", encoding="utf-8")
+
+            loaded = mcp_server._load_images([str(img)])
+            self.assertEqual(len(loaded), 1)
+            self.assertEqual(loaded[0][0], "image/png")
+
+            with self.assertRaises(ValueError):
+                mcp_server._load_images([str(bad)])
+            with self.assertRaises(FileNotFoundError):
+                mcp_server._load_images([str(Path(tmp) / "missing.png")])
+            with self.assertRaises(ValueError):
+                mcp_server._load_images([str(img)] * (mcp_server.MAX_IMAGES_PER_CALL + 1))
+
+            # Anthropic image block shape
+            fake_anth = {"content": [{"type": "text", "text": "ok"}], "stop_reason": "end_turn", "usage": {"input_tokens": 10, "output_tokens": 2}}
+            with mock.patch.object(mcp_server, "_http_json", return_value=fake_anth) as m_http:
+                mcp_server._call_anthropic("gw-anthropic/claude-opus-5-5", [{"role": "user", "content": "check"}], None, None, None, 30, images=loaded)
+                blocks = m_http.call_args.kwargs["body"]["messages"][0]["content"]
+                self.assertEqual(blocks[0]["type"], "image")
+                self.assertEqual(blocks[0]["source"]["media_type"], "image/png")
+                self.assertEqual(blocks[1], {"type": "text", "text": "check"})
+
+            # OpenAI Responses input_image shape
+            fake_resp = {"output_text": "ok", "usage": {"input_tokens": 10, "output_tokens": 2}}
+            with mock.patch.object(mcp_server, "_http_json", return_value=fake_resp) as m_http:
+                mcp_server._call_responses("gw/qwen4-max", "check", [{"role": "user", "content": "check"}], None, "low", None, None, 30, images=loaded)
+                parts = m_http.call_args.kwargs["body"]["input"][0]["content"]
+                self.assertEqual(parts[0], {"type": "input_text", "text": "check"})
+                self.assertEqual(parts[1]["type"], "input_image")
+                self.assertTrue(parts[1]["image_url"].startswith("data:image/png;base64,"))
+
+            # OpenAI Chat image_url shape
+            fake_chat = {"choices": [{"message": {"content": "ok"}}], "usage": {"prompt_tokens": 10, "completion_tokens": 2}}
+            with mock.patch.object(mcp_server, "_http_json", return_value=fake_chat) as m_http:
+                mcp_server._call_chat("gw-chat/model", [{"role": "user", "content": "check"}], None, None, None, None, 30, images=loaded)
+                parts = m_http.call_args.kwargs["body"]["messages"][0]["content"]
+                self.assertEqual(parts[0], {"type": "text", "text": "check"})
+                self.assertEqual(parts[1]["type"], "image_url")
+                self.assertTrue(parts[1]["image_url"]["url"].startswith("data:image/png;base64,"))
+
 
 class TestRolesBenchAndObservability(unittest.TestCase):
     def test_static_graders_pass_and_reject(self) -> None:
