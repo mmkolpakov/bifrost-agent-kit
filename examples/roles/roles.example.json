@@ -1,42 +1,48 @@
 {
   "schema_version": 1,
-  "description": "Abstract role-to-model mapping (Layer 3). Swap models here without editing skills or scripts. Keep family(worker) != family(critic).",
+  "description": "Abstract role-to-model mapping (Layer 3). Swap models here without editing skills or scripts. Keep distinct families across worker, critic, and prover.",
   "roles": {
     "scout": {
-      "model": "openai-fast/replace-with-cheap-model",
+      "model": "openai-fast/replace-with-fast-triage-model",
       "family": "family-a",
       "reasoning_effort": "low",
-      "purpose": "High-volume repo scans, log/abstract screening, onboarding checks"
+      "purpose": "High-volume repo scans, log/literature screening, quick triage"
     },
     "worker": {
-      "model": "openai-fast/replace-with-cheap-model",
-      "family": "family-a",
-      "reasoning_effort": "medium",
-      "purpose": "Bulk code edits and Best-of-N candidate generation behind a deterministic verifier"
-    },
-    "critic": {
-      "model": "openai-logic/replace-with-second-family-model",
+      "model": "openai-coding/replace-with-long-horizon-coder",
       "family": "family-b",
       "reasoning_effort": "medium",
-      "purpose": "Cross-family logic, contract, and edge-case review"
+      "purpose": "Iterative multi-file coding and Best-of-N candidate generation behind a deterministic verifier"
+    },
+    "critic": {
+      "model": "openai-logic/replace-with-reasoning-critic",
+      "family": "family-c",
+      "reasoning_effort": "medium",
+      "purpose": "Cross-family logic, contract, edge-case, and proof-step review"
     },
     "auditor": {
       "model": "openai-sec/replace-with-security-model",
-      "family": "family-c",
+      "family": "family-d",
       "reasoning_effort": "medium",
-      "purpose": "Security, permissions, shell/infra blast-radius audit"
+      "purpose": "Security, permissions, and shell/infra blast-radius audit"
     },
     "architect": {
-      "model": "openai-primary/replace-with-frontier-coder",
-      "family": "family-d",
+      "model": "openai-primary/replace-with-frontier-architect",
+      "family": "family-e",
       "reasoning_effort": "high",
-      "purpose": "System invariants, architecture, complex refactors without tests"
+      "purpose": "System invariants, architecture, scientific/terminal workflows"
     },
     "editor": {
       "model": "anthropic-primary/replace-with-frontier-editor",
-      "family": "family-e",
+      "family": "family-f",
       "reasoning_effort": "high",
-      "purpose": "Hostile anti-bloat Red-Team, prose/API taste (use sparingly on major PRs)"
+      "purpose": "Hostile anti-bloat Red-Team, deep refactoring, and prose/API taste"
+    },
+    "prover": {
+      "model": "openai-math/replace-with-async-math-prover",
+      "family": "family-g",
+      "reasoning_effort": "high",
+      "purpose": "Async formal math and proof verification (not for interactive chat)"
     }
   }
 }
