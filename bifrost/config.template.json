@@ -22,6 +22,26 @@
       "path": "./logs.db"
     }
   },
+  "plugins": [
+    {
+      "enabled": true,
+      "name": "telemetry",
+      "config": {
+        "prometheus_labels": ["role", "project"]
+      }
+    },
+    {
+      "enabled": false,
+      "name": "otel",
+      "config": {
+        "service_name": "bifrost-gateway",
+        "traces_enabled": true,
+        "collector_url": "http://127.0.0.1:4318",
+        "trace_type": "genai_extension",
+        "protocol": "http"
+      }
+    }
+  ],
   "governance": {
     "auth_config": {
       "is_enabled": true,

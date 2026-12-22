@@ -502,9 +502,10 @@ def _call_anthropic(
         payload["temperature"] = float(temperature)
 
     url = f"{BIFROST_BASE_URL}/anthropic/v1/messages"
-    ua = f"bifrost-mcp/{SERVER_VERSION} role={role_tag or 'direct'}"
+    role_val = role_tag or "direct"
+    ua = f"bifrost-mcp/{SERVER_VERSION} role={role_val}"
     t0 = time.monotonic()
-    resp = _http_json("POST", url, body=payload, headers={"anthropic-version": "2023-06-01", "User-Agent": ua}, timeout_s=timeout_s)
+    resp = _http_json("POST", url, body=payload, headers={"anthropic-version": "2023-06-01", "User-Agent": ua, "x-bf-prom-role": role_val}, timeout_s=timeout_s)
     ms = int((time.monotonic() - t0) * 1000)
 
     stop = resp.get("stop_reason") or ""
@@ -560,9 +561,10 @@ def _call_chat(
         payload["reasoning_effort"] = reasoning_effort
 
     url = f"{BIFROST_BASE_URL}/openai/v1/chat/completions"
-    ua = f"bifrost-mcp/{SERVER_VERSION} role={role_tag or 'direct'}"
+    role_val = role_tag or "direct"
+    ua = f"bifrost-mcp/{SERVER_VERSION} role={role_val}"
     t0 = time.monotonic()
-    resp = _http_json("POST", url, body=payload, headers={"User-Agent": ua}, timeout_s=timeout_s)
+    resp = _http_json("POST", url, body=payload, headers={"User-Agent": ua, "x-bf-prom-role": role_val}, timeout_s=timeout_s)
     ms = int((time.monotonic() - t0) * 1000)
     raw_choices = resp.get("choices")
     choices = raw_choices if isinstance(raw_choices, list) else []
@@ -643,9 +645,10 @@ def _call_responses(
         payload["reasoning"] = {"effort": reasoning_effort}
 
     url = f"{BIFROST_BASE_URL}/openai/v1/responses"
-    ua = f"bifrost-mcp/{SERVER_VERSION} role={role_tag or 'direct'}"
+    role_val = role_tag or "direct"
+    ua = f"bifrost-mcp/{SERVER_VERSION} role={role_val}"
     t0 = time.monotonic()
-    resp = _http_json("POST", url, body=payload, headers={"User-Agent": ua}, timeout_s=timeout_s)
+    resp = _http_json("POST", url, body=payload, headers={"User-Agent": ua, "x-bf-prom-role": role_val}, timeout_s=timeout_s)
     ms = int((time.monotonic() - t0) * 1000)
 
     if isinstance(resp.get("output_text"), str) and resp["output_text"]:

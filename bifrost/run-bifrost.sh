@@ -9,12 +9,14 @@ if [[ -d "$HOME/.local/share/fnm/aliases/default/bin" ]]; then
 fi
 
 # Source admin credentials and provider env files (chmod 600).
+set -a
 for env_file in "$BIFROST_DIR"/admin.env "$BIFROST_DIR"/providers.d/*.env; do
   if [[ -f "$env_file" ]]; then
     # shellcheck source=/dev/null
     source "$env_file"
   fi
 done
+set +a
 
 BIFROST_BIN="$(command -v bifrost || true)"
 if [[ -z "$BIFROST_BIN" ]]; then
