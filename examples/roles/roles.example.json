@@ -6,19 +6,19 @@
       "model": "openai-fast/replace-with-fast-triage-model",
       "family": "family-a",
       "reasoning_effort": "low",
-      "purpose": "High-volume repo scans, log/literature screening, quick triage"
+      "purpose": "GROUNDING_PACK extraction (path:line, commands, unknowns), batch triage/screening, parallel repo/literature sweeps (<=4 in-flight)"
     },
     "worker": {
       "model": "openai-coding/replace-with-long-horizon-coder",
       "family": "family-b",
       "reasoning_effort": "medium",
-      "purpose": "Iterative multi-file coding and Best-of-N candidate generation behind a deterministic verifier"
+      "purpose": "Iterative multi-file coding and Best-of-N candidate generation behind a deterministic verifier (<=2 in-flight)"
     },
     "critic": {
       "model": "openai-logic/replace-with-reasoning-critic",
       "family": "family-c",
       "reasoning_effort": "low",
-      "purpose": "Cross-family logic, contract, edge-case, and proof-step review"
+      "purpose": "Evidence-anchored (path:line, PASS|DEFER|FAIL) cross-family logic, contract, edge-case, and proof-step review"
     },
     "auditor": {
       "model": "openai-sec/replace-with-security-model",
