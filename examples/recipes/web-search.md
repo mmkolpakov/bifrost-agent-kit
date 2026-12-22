@@ -65,12 +65,10 @@ Do not attach three overlapping web search MCPs at once. Pick the one that match
 
 Note: Hosted search APIs receive your query terms and snippets; keep proprietary code and credentials out of external search queries. Heavy multi-container research frameworks (`DeerFlow`, `Perplexica`, `LightRAG`) and hosted answer engines (`Perplexity Sonar`) are intentionally outside this repository's scope.
 
-## 3. Anti-Tunnel Research Protocol (Zero Extra Framework)
+## 3. Cross-Family Anti-Tunnel Delta (On Top of Pinned `ARIS` Skills)
 
-To prevent context rot and confirmation bias on long web + local-doc investigations without adding an orchestrator:
+Use pinned `ARIS` skills (`idea-discovery`, `research-lit`, `citation-audit`, `kill-argument`) for the core research loop. Add only this local cross-family / filesystem delta to prevent context rot and confirmation bias:
 
-1. **Filesystem state (`research/<topic>/`):** keep `brief.md`, `claims.tsv` (`id`, exact quote/page/URL, date, source type, `supports|refutes`, confidence), `dissent.md`, and `synthesis.md` on disk rather than accumulating raw search logs in chat.
-2. **Three blank-slate passes across distinct model families:** give only `brief.md` to three independent runs (question framing, literature mapping, practitioner/prior-art sweep) so the first search hit does not anchor the entire run.
-3. **Mandatory cross-family red-team pass:** feed only `claims.tsv` to a different model family tasked exclusively with finding disconfirming evidence, counterexamples, and primary sources (`dissent.md`) before synthesis.
-4. **Separate fact / inference / hypothesis:** treat a non-obvious insight as supported only with an explicit mechanism, at least two independent sources, and a direct response to `dissent.md`.
-5. **Hard stop:** stop after 3 cycles (or 60–90 min), or when two consecutive passes add no high-confidence claims; preserve unresolved contradictions explicitly.
+1. **Filesystem evidence ledger (`research/<topic>/`):** keep `brief.md`, `claims.tsv` (`id`, exact quote/page/URL, date, `supports|refutes`, confidence), and `dissent.md` on disk rather than accumulating raw search logs in chat.
+2. **Cross-family dissent pass:** feed only `claims.tsv` to a different model family (`bifrost-resolve-role critic` or `auditor`) tasked exclusively with disconfirming evidence and counterexamples before synthesis.
+3. **Hard stop:** cap at 3 cycles (or 60–90 min), or stop when two consecutive passes add no high-confidence claims; preserve unresolved contradictions explicitly.
