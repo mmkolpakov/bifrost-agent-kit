@@ -136,6 +136,10 @@ class TestRolesBenchAndObservability(unittest.TestCase):
             roles_bench._grade_json_contract('```json\n{"service":"api-edge","port":8443,"tls":true,"replicas":3,"budget_usd":12.5}\n```')
         )
         self.assertTrue(roles_bench._grade_static_bug('{"bug_lines":[2,5],"categories":["mutable_default","off_by_one"]}'))
+        # Fenced JSON followed by explanation must still pass non-strict tasks (like qwen4-max output)
+        self.assertTrue(
+            roles_bench._grade_static_bug('```json\n{"bug_lines":[2,5],"categories":["mutable_default","off_by_one"]}\n```\n\n**Reasoning:** line 2 mutable default.')
+        )
         self.assertFalse(roles_bench._grade_static_bug('{"bug_lines":[1],"categories":["mutable_default"]}'))
         self.assertTrue(roles_bench._grade_shell_security('{"case_a":"unsafe","case_b":"unsafe","case_c":"safe"}'))
         self.assertTrue(roles_bench._grade_constraints('{"alloc":{"vm_a":18,"vm_b":10,"host":36}}'))

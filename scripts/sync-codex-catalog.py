@@ -77,7 +77,7 @@ def _infer_context_window(model_id: str, meta: dict[str, Any]) -> int:
         if isinstance(val, int) and val > 0:
             return val
     low = model_id.lower()
-    if low.startswith(("claude-", "gpt-6", "gpt-5", "gemini-", "kimi-")):
+    if low.startswith(("claude-", "gpt-6", "gpt-5", "gemini-", "kimi-", "deepseek-v4", "glm-5", "minimax-m4", "qwen4")):
         return 1_000_000
     if low.startswith("grok-"):
         return 500_000

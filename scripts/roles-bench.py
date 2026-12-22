@@ -36,11 +36,17 @@ _ROLE_UA_RE = re.compile(r"\brole=([A-Za-z0-9_-]+)\b")
 
 def _extract_json_strict(text: str) -> Any:
     s = (text or "").strip()
-    if s.startswith("```"):
-        lines = s.splitlines()
-        if len(lines) >= 3 and lines[-1].strip() == "```":
-            s = "\n".join(lines[1:-1]).strip()
-    return json.loads(s)
+    m = re.search(r"```(?:json)?\s*\n(.*?)\n```", s, re.DOTALL | re.IGNORECASE)
+    if m:
+        return json.loads(m.group(1).strip())
+    try:
+        return json.loads(s)
+    except json.JSONDecodeError:
+        start = s.find("{")
+        if start != -1:
+            obj, _ = json.JSONDecoder().raw_decode(s[start:])
+            return obj
+        raise
 
 
 def _grade_json_contract(raw: str) -> bool:
