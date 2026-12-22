@@ -20,6 +20,8 @@ from pathlib import Path
 
 _SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
+_SCHEMA_HDR_RE = re.compile(r"^#\s*schema_version\s*=\s*(\d+)(?:\s*(?:#.*)?)?$")
+LOCK_SCHEMA_VERSION = 1
 
 SHARED_ROOT = Path(os.environ.get("AI_SKILLS_SHARED_DIR", "/usr/local/share/ai-skills"))
 LOCAL_ROOT = Path(os.path.expanduser("~/.local/share/ai"))
@@ -53,7 +55,16 @@ def parse_lock(lock_path: Path) -> list[dict]:
     rows: list[dict] = []
     for line in lock_path.read_text(encoding="utf-8").splitlines():
         s = line.strip()
-        if not s or s.startswith("#"):
+        if not s:
+            continue
+        if s.startswith("#"):
+            m = _SCHEMA_HDR_RE.match(s)
+            if m:
+                sv = int(m.group(1))
+                if sv < 1 or sv > LOCK_SCHEMA_VERSION:
+                    raise SystemExit(
+                        f"Unsupported skills.lock schema_version={sv} (max supported: {LOCK_SCHEMA_VERSION}): {lock_path}"
+                    )
             continue
         parts = s.split("\t")
         if len(parts) < 4:
@@ -194,18 +205,34 @@ def discover_skills(rows: list[dict], store: Path) -> dict[str, dict]:
     custom_dir = store / "custom"
     if custom_dir.is_dir():
         for p in sorted(custom_dir.iterdir()):
-            if p.is_dir() and (p / "SKILL.md").is_file():
+            skill_md = p / "SKILL.md"
+            if p.is_dir() and skill_md.is_file():
                 resolved = p.resolve()
                 try:
                     resolved.relative_to(store_real)
                 except ValueError:
                     continue
+                c_profile = "shared"
+                c_desc = "Custom shared skill"
+                lines = skill_md.read_text(encoding="utf-8", errors="ignore").splitlines()
+                if lines and lines[0].strip() == "---":
+                    for ln in lines[1:30]:
+                        if ln.strip() == "---":
+                            break
+                        if ln.startswith("profile:"):
+                            val = ln.split(":", 1)[1].strip().strip("\"'")
+                            if val and _SAFE_SEGMENT_RE.match(val):
+                                c_profile = val
+                        elif ln.startswith("description:"):
+                            val = ln.split(":", 1)[1].strip().strip("\"'")[:90]
+                            if val:
+                                c_desc = val
                 catalog[p.name] = {
                     "name": p.name,
                     "pack": "custom",
-                    "profile": "shared",
+                    "profile": c_profile,
                     "path": resolved,
-                    "desc": "Custom shared skill",
+                    "desc": c_desc,
                 }
     return catalog
 

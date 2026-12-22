@@ -1,3 +1,4 @@
+# schema_version=1
 # Declarative pinned Agent Skills lockfile (TSV: pack, profile, repo_url, commit_sha, skills_subdir, skills_filter)
 # Shared across Linux users via /usr/local/share/ai-skills (if exported) or ~/.local/share/ai/skills.
 # Sync per user: ai-skills-sync --list | ai-skills-sync --profiles dev,research,math

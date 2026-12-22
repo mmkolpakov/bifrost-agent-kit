@@ -17,6 +17,7 @@ install -m 755 "$REPO_DIR/scripts/sync-ai-policy.py" "$BIN_DIR/sync-ai-policy"
 install -m 755 "$REPO_DIR/scripts/probe-models.py" "$BIN_DIR/bifrost-probe-models"
 install -m 755 "$REPO_DIR/scripts/sync-codex-catalog.py" "$BIN_DIR/bifrost-sync-codex-catalog"
 install -m 755 "$REPO_DIR/scripts/sync-roles.py" "$BIN_DIR/bifrost-sync-roles"
+ln -sf "$BIN_DIR/bifrost-sync-roles" "$BIN_DIR/bifrost-resolve-role"
 install -m 755 "$REPO_DIR/scripts/roles-bench.py" "$BIN_DIR/bifrost-roles-bench"
 install -m 755 "$REPO_DIR/scripts/ai-skills-sync.py" "$BIN_DIR/ai-skills-sync"
 install -m 755 "$REPO_DIR/scripts/doctor.py" "$BIN_DIR/bifrost-doctor"
@@ -70,12 +71,37 @@ if command -v systemctl >/dev/null 2>&1; then
   systemctl --user daemon-reload || true
 fi
 
+# 4. Non-destructive schema compatibility check on existing configs (guards mixed-version upgrades)
+python3 - "$BIFROST_DIR/roles.json" "${XDG_CACHE_HOME:-$HOME/.cache}/bifrost/health.json" "$AI_SKILLS_DIR/skills.lock" <<'PY'
+import json, os, re, sys
+roles_p, health_p, lock_p = sys.argv[1:4]
+hdr_re = re.compile(r"^#\s*schema_version\s*=\s*(\d+)(?:\s*(?:#.*)?)?$")
+for label, p in (("roles.json", roles_p), ("health.json", health_p)):
+    if os.path.isfile(p):
+        try:
+            with open(p, encoding="utf-8") as fh:
+                sv = json.load(fh).get("schema_version", 1)
+            if not isinstance(sv, int) or isinstance(sv, bool) or sv < 1 or sv > 1:
+                print(f"WARNING: {label} ({p}) has unsupported schema_version={sv!r} (expected 1).", file=sys.stderr)
+        except Exception as exc:
+            print(f"WARNING: Could not parse {label} ({p}): {exc}", file=sys.stderr)
+if os.path.isfile(lock_p):
+    with open(lock_p, encoding="utf-8") as fh:
+        for ln in fh:
+            m = hdr_re.match(ln.strip())
+            if m:
+                sv = int(m.group(1))
+                if sv < 1 or sv > 1:
+                    print(f"WARNING: skills.lock ({lock_p}) has unsupported schema_version={sv} (expected 1).", file=sys.stderr)
+                break
+PY
+
 cat <<EOF
 
 Installed bifrost-agent-kit to $BIN_DIR and $BIFROST_DIR.
 
 Next steps:
-  1. Install Bifrost if not already present:  npm i -g @maximhq/bifrost
+  1. Install tested Bifrost release if not already present:  npm i -g @maximhq/bifrost@1.6.3
   2. Put provider keys in $BIFROST_DIR/providers.d/*.env (chmod 600)
      and edit $BIFROST_DIR/config.json (see presets/ and examples/providers/).
   3. Enable gateway:   systemctl --user enable --now bifrost.service

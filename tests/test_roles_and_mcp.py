@@ -80,6 +80,42 @@ class TestRolesSync(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 sync_roles.load_roles(bad_name)
 
+    def test_headless_resolve_role_and_schema_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rp = root / "roles.json"
+            rp.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "roles": {
+                            "critic": {"model": "gw/qwen4-max", "family": "qwen", "reasoning_effort": "low", "purpose": "review"},
+                            "editor": {"model": "gw-anthropic/claude-opus-5-5", "family": "anthropic", "reasoning_effort": "high", "purpose": "edit"},
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            roles = sync_roles.load_roles(rp)
+            c_out = sync_roles.resolve_role_payload(roles, "critic", gateway_url="http://127.0.0.1:8088")
+            self.assertEqual(c_out["schema_version"], 1)
+            self.assertEqual(c_out["protocol"], "openai_responses")
+            self.assertEqual(c_out["base_url"], "http://127.0.0.1:8088/openai/v1")
+
+            e_out = sync_roles.resolve_role_payload(roles, "editor", gateway_url="http://127.0.0.1:8088")
+            self.assertEqual(e_out["protocol"], "anthropic_messages")
+            self.assertEqual(e_out["base_url"], "http://127.0.0.1:8088/anthropic")
+
+            self.assertEqual(sync_roles._parse_role_stdin('{"role": "critic"}\n'), "critic")
+            self.assertEqual(sync_roles._parse_role_stdin("editor\n"), "editor")
+            with self.assertRaises(KeyError):
+                sync_roles.resolve_role_payload(roles, "missing")
+
+            future_rp = root / "future.json"
+            future_rp.write_text(json.dumps({"schema_version": 99, "roles": {"a": {"model": "p/m"}}}), encoding="utf-8")
+            with self.assertRaises(SystemExit):
+                sync_roles.load_roles(future_rp)
+
 
 class TestMcpRolesAndAnthropicTruncation(unittest.TestCase):
     def test_resolve_role_and_default_effort(self) -> None:

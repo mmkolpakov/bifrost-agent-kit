@@ -85,6 +85,14 @@ class TestAdaptiveHealth(unittest.TestCase):
             self.assertEqual(store["entries"]["prov-a/bad-model"]["status"], "degraded")
             self.assertEqual(store["entries"]["prov-a/good-model"]["status"], "ok")
 
+    def test_rejects_unsupported_future_health_schema(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            hp = os.path.join(tmp, "health.json")
+            with open(hp, "w", encoding="utf-8") as fh:
+                fh.write('{"schema_version": 99, "entries": {}}\n')
+            with self.assertRaises(SystemExit):
+                bifrost_health.load_health(hp)
+
 
 class TestCodexCatalogSync(unittest.TestCase):
     def test_hide_degraded_vs_show_all_and_context_inference(self) -> None:

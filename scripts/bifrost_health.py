@@ -35,6 +35,7 @@ BACKOFF_LADDERS: dict[str, tuple[int, ...]] = {
     "bad_request_400": (1800, 7200, 21600, 43200),
 }
 OK_TTL_SECONDS = 86400  # 24h informational freshness window for healthy probes
+SCHEMA_VERSION = 1
 
 
 def classify_error(http_status: int, message: str = "") -> str:
@@ -60,18 +61,25 @@ def compute_cooldown(reason_class: str, consecutive_failures: int) -> int:
 
 def load_health(path: str = DEFAULT_HEALTH_PATH) -> dict[str, Any]:
     if not os.path.isfile(path):
-        return {"schema_version": 1, "entries": {}}
+        return {"schema_version": SCHEMA_VERSION, "entries": {}}
     try:
         with open(path, encoding="utf-8") as fh:
             data = json.load(fh)
-        if isinstance(data, dict) and isinstance(data.get("entries"), dict):
-            return data
     except Exception:
-        pass
-    return {"schema_version": 1, "entries": {}}
+        return {"schema_version": SCHEMA_VERSION, "entries": {}}
+    if isinstance(data, dict) and isinstance(data.get("entries"), dict):
+        sv = data.get("schema_version", 1)
+        if not isinstance(sv, int) or isinstance(sv, bool) or sv < 1 or sv > SCHEMA_VERSION:
+            raise SystemExit(
+                f"Unsupported health.json schema_version={sv!r} (max supported: {SCHEMA_VERSION}): {path}"
+            )
+        data["schema_version"] = SCHEMA_VERSION
+        return data
+    return {"schema_version": SCHEMA_VERSION, "entries": {}}
 
 
 def save_health(data: dict[str, Any], path: str = DEFAULT_HEALTH_PATH) -> None:
+    data["schema_version"] = SCHEMA_VERSION
     parent = os.path.dirname(os.path.abspath(path))
     os.makedirs(parent, exist_ok=True)
     tmp_path = None

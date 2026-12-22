@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 import stat
 import subprocess
@@ -86,6 +87,41 @@ def main() -> int:
             print("[OK]   SSOT policy targets are in sync")
         else:
             print(f"[WARN] SSOT policy drift: {r.stdout.strip() or r.stderr.strip()}")
+
+    # Check v1.0 schema compatibility across roles.json, health.json, and skills.lock
+    shared_lock = os.path.join(os.environ.get("AI_SKILLS_SHARED_DIR", "/usr/local/share/ai-skills"), "skills.lock")
+    local_lock = os.path.join(
+        os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"), "ai", "skills.lock"
+    )
+    lock_path = shared_lock if os.path.isfile(shared_lock) else local_lock
+    hdr_re = re.compile(r"^#\s*schema_version\s*=\s*(\d+)(?:\s*(?:#.*)?)?$")
+    schema_checks = [
+        ("roles.json", os.path.join(BIFROST_DIR, "roles.json"), "json", 1),
+        ("health.json", os.path.expanduser(os.environ.get("BIFROST_HEALTH_PATH", "~/.cache/bifrost/health.json")), "json", 1),
+        ("skills.lock", lock_path, "tsv", 1),
+    ]
+    for label, spath, kind, max_v in schema_checks:
+        if not os.path.isfile(spath):
+            continue
+        try:
+            if kind == "json":
+                with open(spath, encoding="utf-8") as fh:
+                    sv = json.load(fh).get("schema_version", 1)
+            else:
+                sv = 1
+                with open(spath, encoding="utf-8") as fh:
+                    for ln in fh:
+                        m = hdr_re.match(ln.strip())
+                        if m:
+                            sv = int(m.group(1))
+                            break
+            if not isinstance(sv, int) or isinstance(sv, bool) or sv < 1 or sv > max_v:
+                print(f"[FAIL] {label} has unsupported schema_version={sv!r} (max supported: {max_v})")
+                issues += 1
+            else:
+                print(f"[OK]   {label} schema_version={sv}")
+        except Exception as e:
+            print(f"[WARN] Could not verify {label} schema: {e}")
 
     # Read-only SQLite summary
     cfg_db = os.path.join(BIFROST_DIR, "config.db")

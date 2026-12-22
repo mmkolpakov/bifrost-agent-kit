@@ -87,6 +87,29 @@ class TestMultiUserSkillsSync(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 ai_skills_sync.parse_lock(bad_sha)
 
+    def test_lock_schema_version_and_custom_profile_frontmatter(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ok_lock = root / "ok.lock"
+            ok_lock.write_text("# schema_version=1\n", encoding="utf-8")
+            self.assertEqual(ai_skills_sync.parse_lock(ok_lock), [])
+
+            future_lock = root / "future.lock"
+            future_lock.write_text("# schema_version=99\n", encoding="utf-8")
+            with self.assertRaises(SystemExit):
+                ai_skills_sync.parse_lock(future_lock)
+
+            store = root / "store"
+            custom_doc = store / "custom" / "docs-humanizer"
+            custom_doc.mkdir(parents=True)
+            (custom_doc / "SKILL.md").write_text(
+                "---\nname: docs-humanizer\nprofile: docs\ndescription: Strip AI prose patterns\n---\n",
+                encoding="utf-8",
+            )
+            cat = ai_skills_sync.discover_skills([], store)
+            self.assertEqual(cat["docs-humanizer"]["profile"], "docs")
+            self.assertIn("Strip AI prose", cat["docs-humanizer"]["desc"])
+
 
 if __name__ == "__main__":
     unittest.main()

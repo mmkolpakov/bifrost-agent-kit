@@ -20,6 +20,39 @@ Does not:
 
 ## Architecture
 
+```mermaid
+flowchart TD
+    subgraph L1["Layer 1 · Transport & Governance"]
+        direction LR
+        Agent["Any Coding Agent<br/>Codex · Claude Code · OpenCode<br/>DeepSeek Harness · MCP clients"]
+        Gateway["Local Bifrost Gateway<br/>127.0.0.1:8088<br/>Protocol Split · Prompt Cache<br/>Daily Budgets · Cooldown Health"]
+        Upstream["Upstream Models<br/>Cloud or Local"]
+        Agent -->|"one entry point"| Gateway
+        Gateway -->|"single governed route"| Upstream
+    end
+
+    subgraph L2["Layer 2 · Shared Skills"]
+        direction LR
+        Lock["skills.lock<br/>pinned skill manifest"]
+        Sync["ai-skills-sync"]
+        OptIn["Per-User Opt-In<br/>SKILL.md · default: none"]
+        Lock --> Sync --> OptIn
+    end
+
+    subgraph L3["Layer 3 · Quality Gate & Roles"]
+        direction LR
+        Roles["roles.json"]
+        Resolve["bifrost-resolve-role<br/>[profiles.*]"]
+        Review["Independent Cross-Family Review<br/>worker != critic != prover"]
+        Logs["logs.db<br/>Observability"]
+        Roles --> Resolve --> Review
+        Review -->|"audit trail"| Logs
+    end
+```
+
+<details>
+<summary>Protocol routes and SSOT policy sync paths</summary>
+
 ```text
 Codex CLI/Desktop ──(Responses + NO_PROXY)──┐
 Claude Code       ──(Anthropic /messages)───┤──► Bifrost (127.0.0.1:8088, systemd)
@@ -31,6 +64,8 @@ Antigravity       ──(stdio MCP bridge)──────┘         ├─�
                     ──► ~/.claude/CLAUDE.md
                     ──► bifrost-mcp-server instructions
 ```
+
+</details>
 
 ## Repository layout
 
@@ -53,7 +88,7 @@ scripts/
   bifrost_health.py         # Local cooldown cache (~/.cache/bifrost/health.json) + logs.db passive ingest (CLI: `bifrost-health`, e.g. `bifrost-health clear <prefix>`)
   probe-models.py           # Live probe for Responses/Anthropic, stream+tools, reasoning.effort (+ --save-health; CLI: `bifrost-probe-models`)
   sync-codex-catalog.py     # Provider-agnostic Codex catalog sync (cooldown health, --notify, --restart-app, context scaling; CLI: `bifrost-sync-codex-catalog`)
-  sync-roles.py             # Syncs ~/.config/bifrost/roles.json -> Codex [profiles.<role>] with family-diversity check (CLI: `bifrost-sync-roles`)
+  sync-roles.py             # Syncs ~/.config/bifrost/roles.json -> Codex [profiles.<role>] + headless JSON resolver (`bifrost-sync-roles`, `bifrost-resolve-role`)
   roles-bench.py            # Zero-exec static 5-task smoke eval + read-only logs.db role observability report (CLI: `bifrost-roles-bench`)
   ai-skills-sync.py         # Multi-user declarative Agent Skills sync (Codex & Claude Code, shared store + opt-in profiles)
   sync-ai-policy.py         # Atomic SSOT sync + --check drift/secret check
@@ -67,7 +102,7 @@ install.sh                  # Zero-sudo installer to ~/.local/bin and ~/.config/
 
 - Linux with `systemd --user`
 - Python 3.10+ (standard library only; no `pip` dependencies)
-- Node.js / npm with `@maximhq/bifrost` installed (`npm i -g @maximhq/bifrost`)
+- Node.js / npm with `@maximhq/bifrost` installed (tested with `@maximhq/bifrost@1.6.3` / `bifrost-http v2.9.2`: `npm i -g @maximhq/bifrost@1.6.3`)
 
 ## Quick start
 
@@ -125,7 +160,22 @@ Session pack/restore, redacted Git archives, and cross-agent handoff live in a s
 To avoid mixing plumbing, methodologies, and model churn:
 1. **Layer 1 — Gateway & Tools:** Bifrost config, MCP bridge (`bifrost-models` / `bifrost-mcp-server`), cooldown health cache (`~/.config/bifrost/config.json`, `bifrost-sync-codex-catalog`).
 2. **Layer 2 — Agent Skills:** Vendor-neutral skills (`SKILL.md`, `skills.lock` via `ai-skills-sync`); skills never reference vendor model IDs.
-3. **Layer 3 — Abstract Role Bindings (optional):** `~/.config/bifrost/roles.json` maps abstract roles (`scout`, `worker`, `critic`, `auditor`, `architect`, `editor`, `prover`) to current models (keeping distinct families across `worker`, `critic`, and `prover`). Run `bifrost-sync-roles` to generate native Codex `[profiles.<role>]` blocks (`codex exec -p worker`) and resolve `role=` in `bifrost-mcp-server`.
+3. **Layer 3 — Abstract Role Bindings (optional):** `~/.config/bifrost/roles.json` (`schema_version: 1`) maps abstract roles (`scout`, `worker`, `critic`, `auditor`, `architect`, `editor`, `prover`) to current models (keeping distinct families across `worker`, `critic`, and `prover`). Run `bifrost-sync-roles` to generate native Codex `[profiles.<role>]` blocks (`codex exec -p worker`), `bifrost-resolve-role <role>` (or stdin JSON) for headless harness/CI scripts (DeepSeek Harness, SuperAgent, OpenCode), and `role=` in `bifrost-mcp-server`.
+
+## v1.0 Stability, Extension Seams, and Kill-Switch
+
+To survive rapid agent-harness churn without turning into an orchestrator, `v1.0` freezes only thin, harness-agnostic contracts:
+
+- **Frozen v1.0 seams:**
+  - `clients/<harness>/` — sole integration point for client-specific snippets and wrappers (keep harness logic out of core scripts).
+  - `roles.json` (`schema_version: 1`) + headless `bifrost-resolve-role <role>` JSON output (`schema_version`, `role`, `model`, `family`, `reasoning_effort`, `protocol`, `base_url`; exit `0` / `2`).
+  - `skills.lock` (`# schema_version=1` TSV + pinned commit SHA) and `health.json` (`schema_version: 1`).
+  - `bifrost-mcp-server` core read/query tools (`list_models`, `ask_model`, `compare_models`, `bifrost_status`).
+  - **External deterministic verifier hook (for proof-carrying / CI loops such as Lean or Rattle):** keep verifiers outside this repo; invoke any executable that accepts JSON `{schema_version, candidate, workspace}` and returns `{ok, diagnostics[], artifacts[]}` with exit codes `0` (pass), `1` (fail), `2` (tool error).
+- **Upstream kill-switch (explicit retirement triggers):**
+  - Retire `bifrost-mcp-server` role routing if upstream Bifrost native MCP absorbs abstract role resolution and per-role `logs.db` reporting.
+  - Retire `ai-skills-sync` if `skills.sh` / `openskills` adds read-only multi-user offline store export (`/usr/local/share/ai-skills`).
+  - Keep `docx`/`pptx`/GOST/LaTeX/Typst and anti-AI-slop rules strictly out of this repo (install as optional local CLI tools + an opt-in `docs` skill profile).
 
 ## Disclaimer and License
 
