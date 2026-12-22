@@ -1,0 +1,104 @@
+{
+  "env_file_example": "~/.config/bifrost/providers.d/quanteex.env -> export QUANTEEX_API_KEY=\"REPLACE_ME\"",
+  "notes": "Three-way protocol split (Responses, Chat Completions with responses disabled, Anthropic Messages with prompt caching) plus a CEL rule redirecting accidental Claude calls on OpenAI prefixes.",
+  "providers": {
+    "quanteex": {
+      "keys": [
+        {
+          "name": "quanteex-key",
+          "value": "env.QUANTEEX_API_KEY",
+          "models": ["*"],
+          "weight": 1
+        }
+      ],
+      "network_config": {
+        "base_url": "https://api.quanteex.com",
+        "default_request_timeout_in_seconds": 300,
+        "max_retries": 1,
+        "retry_backoff_initial": 500,
+        "retry_backoff_max": 4000
+      },
+      "custom_provider_config": {
+        "base_provider_type": "openai",
+        "allowed_requests": {
+          "list_models": true,
+          "chat_completion": true,
+          "chat_completion_stream": true,
+          "responses": true,
+          "responses_stream": true
+        }
+      }
+    },
+    "quanteex-chat": {
+      "keys": [
+        {
+          "name": "quanteex-chat-key",
+          "value": "env.QUANTEEX_API_KEY",
+          "models": ["*"],
+          "weight": 1
+        }
+      ],
+      "network_config": {
+        "base_url": "https://api.quanteex.com",
+        "default_request_timeout_in_seconds": 300,
+        "max_retries": 1,
+        "retry_backoff_initial": 500,
+        "retry_backoff_max": 4000
+      },
+      "custom_provider_config": {
+        "base_provider_type": "openai",
+        "allowed_requests": {
+          "list_models": true,
+          "chat_completion": true,
+          "chat_completion_stream": true,
+          "responses": false,
+          "responses_stream": false
+        }
+      }
+    },
+    "quanteex-anthropic": {
+      "keys": [
+        {
+          "name": "quanteex-anthropic-key",
+          "value": "env.QUANTEEX_API_KEY",
+          "models": ["*"],
+          "weight": 1
+        }
+      ],
+      "network_config": {
+        "base_url": "https://api.quanteex.com",
+        "default_request_timeout_in_seconds": 300,
+        "max_retries": 1,
+        "retry_backoff_initial": 500,
+        "retry_backoff_max": 4000
+      },
+      "prompt_cache": {
+        "cache_control_injection_points": [
+          { "location": "message", "role": "system" },
+          { "location": "message", "index": -1 }
+        ]
+      },
+      "custom_provider_config": {
+        "base_provider_type": "anthropic",
+        "allowed_requests": {
+          "list_models": true,
+          "chat_completion": true,
+          "chat_completion_stream": true,
+          "responses": true,
+          "responses_stream": true
+        }
+      }
+    }
+  },
+  "routing_rules": [
+    {
+      "id": "route-quanteex-claude-to-anthropic",
+      "name": "Route Quanteex Claude models to quanteex-anthropic",
+      "enabled": true,
+      "scope": "global",
+      "priority": 10,
+      "cel_expression": "(provider == 'quanteex' || provider == 'quanteex-chat') && model.startsWith('claude-')",
+      "targets": [{ "provider": "quanteex-anthropic", "weight": 1 }]
+    }
+  ]
+}

@@ -1,0 +1,66 @@
+{
+  "env_file_example": "~/.config/bifrost/providers.d/codex-sale.env -> export CODEX_SALE_API_KEY=\"REPLACE_ME\"",
+  "notes": "Splits OpenAI Responses and Anthropic Messages into two Bifrost provider IDs. Check live model availability and supported reasoning efforts with bifrost-probe-models.",
+  "providers": {
+    "codex-sale": {
+      "keys": [
+        {
+          "name": "codex-sale-key",
+          "value": "env.CODEX_SALE_API_KEY",
+          "models": ["*"],
+          "weight": 1
+        }
+      ],
+      "network_config": {
+        "base_url": "https://codex.sale",
+        "default_request_timeout_in_seconds": 300,
+        "max_retries": 1,
+        "retry_backoff_initial": 500,
+        "retry_backoff_max": 4000
+      },
+      "custom_provider_config": {
+        "base_provider_type": "openai",
+        "allowed_requests": {
+          "list_models": true,
+          "chat_completion": true,
+          "chat_completion_stream": true,
+          "responses": true,
+          "responses_stream": true
+        }
+      }
+    },
+    "codex-sale-anthropic": {
+      "keys": [
+        {
+          "name": "codex-sale-anthropic-key",
+          "value": "env.CODEX_SALE_API_KEY",
+          "models": ["*"],
+          "weight": 1
+        }
+      ],
+      "network_config": {
+        "base_url": "https://codex.sale",
+        "default_request_timeout_in_seconds": 300,
+        "max_retries": 1,
+        "retry_backoff_initial": 500,
+        "retry_backoff_max": 4000
+      },
+      "prompt_cache": {
+        "cache_control_injection_points": [
+          { "location": "message", "role": "system" },
+          { "location": "message", "index": -1 }
+        ]
+      },
+      "custom_provider_config": {
+        "base_provider_type": "anthropic",
+        "allowed_requests": {
+          "list_models": true,
+          "chat_completion": true,
+          "chat_completion_stream": true,
+          "responses": true,
+          "responses_stream": true
+        }
+      }
+    }
+  }
+}

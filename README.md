@@ -40,7 +40,7 @@ bifrost/
   run-bifrost.sh            # Sources ~/.config/bifrost/providers.d/*.env and enforces NO_PROXY
 presets/                    # Vendor-neutral protocol templates (openai, chat, anthropic-cached, local)
 examples/
-  providers/                # Vendor-neutral multi-protocol gateway + CEL routing example
+  providers/                # Generic multi-protocol template + 3 gateway examples (see disclaimer)
   policy/                   # Starter SSOT policy template
 clients/
   codex/                    # config.toml snippet + NO_PROXY wrappers

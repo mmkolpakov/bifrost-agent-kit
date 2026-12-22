@@ -1,0 +1,77 @@
+{
+  "env_file_example": "~/.config/bifrost/providers.d/jetapi.env -> export JETAPI_API_KEY=\"REPLACE_ME\"",
+  "notes": "Two-way split: OpenAI Responses/Chat under jetapi and Anthropic Messages with prompt caching under jetapi-anthropic, plus a CEL rule redirecting Claude models.",
+  "providers": {
+    "jetapi": {
+      "keys": [
+        {
+          "name": "jetapi-key",
+          "value": "env.JETAPI_API_KEY",
+          "models": ["*"],
+          "weight": 1
+        }
+      ],
+      "network_config": {
+        "base_url": "https://jetapi.org",
+        "default_request_timeout_in_seconds": 300,
+        "max_retries": 1,
+        "retry_backoff_initial": 500,
+        "retry_backoff_max": 4000
+      },
+      "custom_provider_config": {
+        "base_provider_type": "openai",
+        "allowed_requests": {
+          "list_models": true,
+          "chat_completion": true,
+          "chat_completion_stream": true,
+          "responses": true,
+          "responses_stream": true
+        }
+      }
+    },
+    "jetapi-anthropic": {
+      "keys": [
+        {
+          "name": "jetapi-anthropic-key",
+          "value": "env.JETAPI_API_KEY",
+          "models": ["*"],
+          "weight": 1
+        }
+      ],
+      "network_config": {
+        "base_url": "https://jetapi.org",
+        "default_request_timeout_in_seconds": 300,
+        "max_retries": 1,
+        "retry_backoff_initial": 500,
+        "retry_backoff_max": 4000
+      },
+      "prompt_cache": {
+        "cache_control_injection_points": [
+          { "location": "message", "role": "system" },
+          { "location": "message", "index": -1 }
+        ]
+      },
+      "custom_provider_config": {
+        "base_provider_type": "anthropic",
+        "allowed_requests": {
+          "list_models": true,
+          "chat_completion": true,
+          "chat_completion_stream": true,
+          "responses": true,
+          "responses_stream": true
+        }
+      }
+    }
+  },
+  "routing_rules": [
+    {
+      "id": "route-jetapi-claude-to-anthropic",
+      "name": "Route JetAPI Claude models to jetapi-anthropic",
+      "enabled": true,
+      "scope": "global",
+      "priority": 11,
+      "cel_expression": "provider == 'jetapi' && model.startsWith('claude-')",
+      "targets": [{ "provider": "jetapi-anthropic", "weight": 1 }]
+    }
+  ]
+}
