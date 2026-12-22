@@ -322,17 +322,23 @@ def _provider_protocol(model: str) -> str:
     return "responses"
 
 
-def _load_roles(path: str | None = None) -> dict[str, dict[str, Any]]:
+def _load_roles(path: str | None = None, *, strict: bool = False) -> dict[str, dict[str, Any]]:
     rp = path or BIFROST_ROLES_PATH
     if not os.path.isfile(rp):
         return {}
     try:
         with open(rp, encoding="utf-8") as fh:
             raw = json.load(fh)
-        roles = raw.get("roles") if isinstance(raw, dict) else None
-        return roles if isinstance(roles, dict) else {}
-    except Exception:
+    except Exception as exc:
+        if strict:
+            raise ValueError(f"Failed to parse roles file {rp}: {exc}") from None
         return {}
+    roles = raw.get("roles") if isinstance(raw, dict) else None
+    if not isinstance(roles, dict):
+        if strict:
+            raise ValueError(f"Invalid roles file {rp}: missing 'roles' object.")
+        return {}
+    return roles
 
 
 def _resolve_target(
@@ -343,11 +349,13 @@ def _resolve_target(
 ) -> tuple[str, str | None, str | None]:
     m = str(model or "").strip()
     r = str(role or "").strip()
+    if m and r:
+        raise ValueError("Specify either 'model' or 'role', not both.")
     if m:
         return m, reasoning_effort, None
     if not r:
         raise ValueError("Provide either 'model' or 'role'.")
-    roles = _load_roles(roles_path)
+    roles = _load_roles(roles_path, strict=True)
     spec = roles.get(r)
     if not isinstance(spec, dict) or not spec.get("model"):
         known = ", ".join(sorted(roles.keys())) or "(none configured)"
@@ -355,6 +363,13 @@ def _resolve_target(
     resolved_model = str(spec["model"]).strip()
     resolved_eff = reasoning_effort or (str(spec.get("reasoning_effort") or "").strip() or None)
     return resolved_model, resolved_eff, r
+
+
+def _default_anthropic_max_tokens(model: str) -> int:
+    low = model.lower()
+    if "claude-3-" in low or "claude-3." in low or "haiku" in low:
+        return 8192
+    return DEFAULT_ANTHROPIC_MAX_TOKENS
 
 
 def _call_anthropic(
@@ -375,7 +390,12 @@ def _call_anthropic(
     if not anth_msgs:
         raise ValueError("Anthropic Messages requires at least one non-system message.")
 
-    eff_max_tokens = int(max_tokens) if max_tokens is not None else DEFAULT_ANTHROPIC_MAX_TOKENS
+    if max_tokens is not None:
+        eff_max_tokens = int(max_tokens)
+        if eff_max_tokens <= 0:
+            raise ValueError("max_tokens must be a positive integer.")
+    else:
+        eff_max_tokens = _default_anthropic_max_tokens(model)
     payload: dict[str, Any] = {
         "model": model,
         "max_tokens": eff_max_tokens,
@@ -401,8 +421,9 @@ def _call_anthropic(
         ]
         if thinking_parts:
             text = f"(only thinking tokens before stop_reason={stop or 'unknown'!r}; raise max_tokens above {eff_max_tokens})\n\n" + "".join(thinking_parts)[:1500]
-    elif stop == "max_tokens":
-        text = f"{text.rstrip()}\n\n[WARNING: output truncated at stop_reason='max_tokens' (max_tokens={eff_max_tokens}); thinking + text exhausted the budget — raise max_tokens.]"
+    if stop == "max_tokens" and "stop_reason=" not in text:
+        prefix = f"{text.rstrip()}\n\n" if text.strip() else ""
+        text = f"{prefix}[WARNING: output truncated at stop_reason='max_tokens' (max_tokens={eff_max_tokens}); thinking + text exhausted the budget — raise max_tokens.]"
 
     u = resp.get("usage") or {}
     tok = f"in={u.get('input_tokens', 0)}"
@@ -517,6 +538,8 @@ def tool_ask_model(args: dict[str, Any]) -> str:
 def tool_compare_models(args: dict[str, Any]) -> str:
     models = args.get("models")
     roles = args.get("roles")
+    if models and roles:
+        raise ValueError("Specify either 'models' or 'roles', not both.")
     targets: list[tuple[str, dict[str, Any]]] = []
     if isinstance(roles, list) and roles:
         if not (2 <= len(roles) <= 6):
