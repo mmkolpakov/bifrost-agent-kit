@@ -59,7 +59,7 @@ CHAT_PROVIDERS = {
 }
 
 SERVER_NAME = "bifrost-models"
-SERVER_VERSION = "1.4.0"
+SERVER_VERSION = "1.4.1"
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
 
 DEFAULT_SERVER_INSTRUCTIONS = (
@@ -321,6 +321,19 @@ def _normalize_messages(prompt: str | None, messages: list[dict[str, Any]] | Non
     return out
 
 
+def _safe_int(val: Any, default: int = 0) -> int:
+    if isinstance(val, bool) or val is None:
+        return default
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def _as_dict(val: Any) -> dict[str, Any]:
+    return val if isinstance(val, dict) else {}
+
+
 def _extract_text_blocks(content: Any) -> str:
     if isinstance(content, str):
         return content
@@ -551,11 +564,36 @@ def _call_chat(
     t0 = time.monotonic()
     resp = _http_json("POST", url, body=payload, headers={"User-Agent": ua}, timeout_s=timeout_s)
     ms = int((time.monotonic() - t0) * 1000)
-    choices = resp.get("choices") or []
-    text = _extract_text_blocks((choices[0].get("message") or {}).get("content")) if choices else ""
-    u = resp.get("usage") or {}
-    cached = (u.get("prompt_tokens_details") or {}).get("cached_tokens", 0)
-    return text, f"[{model} | {ms}ms | in={u.get('prompt_tokens', 0)}/cached={cached}/out={u.get('completion_tokens', 0)}]"
+    raw_choices = resp.get("choices")
+    choices = raw_choices if isinstance(raw_choices, list) else []
+    first_choice = _as_dict(choices[0]) if choices else {}
+    finish_reason = str(first_choice.get("finish_reason") or "")
+    text = _extract_text_blocks(_as_dict(first_choice.get("message")).get("content")) if first_choice else ""
+    u = _as_dict(resp.get("usage"))
+    cached = _safe_int(_as_dict(u.get("prompt_tokens_details")).get("cached_tokens"))
+    out_tok = _safe_int(u.get("completion_tokens"))
+    reasoning_tok = _safe_int(_as_dict(u.get("completion_tokens_details")).get("reasoning_tokens"))
+
+    if finish_reason == "length":
+        meta = ["finish_reason='length'"]
+        if "max_tokens" in payload:
+            meta.append(f"max_tokens={payload['max_tokens']}")
+        if reasoning_tok > 0:
+            meta.append(f"reasoning_tokens={reasoning_tok}")
+        prefix = f"{text.rstrip()}\n\n" if text.strip() else ""
+        text = f"{prefix}[WARNING: output truncated ({', '.join(meta)}); reasoning + text exhausted the budget — omit max_tokens or raise it.]"
+    elif not text.strip() and (reasoning_tok > 0 or out_tok > 0):
+        meta = [f"out={out_tok}"]
+        if reasoning_tok > 0:
+            meta.append(f"reasoning_tokens={reasoning_tok}")
+        if "max_tokens" in payload:
+            meta.append(f"max_tokens={payload['max_tokens']}")
+        text = f"[WARNING: empty visible output ({', '.join(meta)}); reasoning likely exhausted the output budget — omit max_tokens or raise it.]"
+
+    tok = f"in={_safe_int(u.get('prompt_tokens'))}/cached={cached}/out={out_tok}"
+    if reasoning_tok > 0:
+        tok += f"/reasoning={reasoning_tok}"
+    return text, f"[{model} | {ms}ms | {tok}]"
 
 
 def _call_responses(
@@ -621,9 +659,36 @@ def _call_responses(
                     parts.append(chunk)
         text = "\n".join(parts)
 
-    u = resp.get("usage") or {}
-    cached = (u.get("input_tokens_details") or {}).get("cached_tokens", 0)
-    return text, f"[{model} | {ms}ms | in={u.get('input_tokens', 0)}/cached={cached}/out={u.get('output_tokens', 0)}]"
+    u = _as_dict(resp.get("usage"))
+    cached = _safe_int(_as_dict(u.get("input_tokens_details")).get("cached_tokens"))
+    out_tok = _safe_int(u.get("output_tokens"))
+    reasoning_tok = _safe_int(_as_dict(u.get("output_tokens_details")).get("reasoning_tokens"))
+
+    status = str(resp.get("status") or "")
+    inc_reason = str(_as_dict(resp.get("incomplete_details")).get("reason") or "")
+    if status == "incomplete":
+        meta = ["status='incomplete'"]
+        if inc_reason:
+            meta.append(f"reason={inc_reason!r}")
+        if "max_output_tokens" in payload:
+            meta.append(f"max_output_tokens={payload['max_output_tokens']}")
+        if reasoning_tok > 0:
+            meta.append(f"reasoning_tokens={reasoning_tok}")
+        prefix = f"{text.rstrip()}\n\n" if text.strip() else ""
+        hint = "reasoning + text exhausted the budget — omit max_tokens or raise it." if inc_reason == "max_output_tokens" else "response stopped before completion."
+        text = f"{prefix}[WARNING: response incomplete ({', '.join(meta)}); {hint}]"
+    elif not text.strip() and (reasoning_tok > 0 or out_tok > 0):
+        meta = [f"out={out_tok}"]
+        if reasoning_tok > 0:
+            meta.append(f"reasoning_tokens={reasoning_tok}")
+        if "max_output_tokens" in payload:
+            meta.append(f"max_output_tokens={payload['max_output_tokens']}")
+        text = f"[WARNING: empty visible output ({', '.join(meta)}); reasoning likely exhausted the output budget — omit max_tokens or raise it.]"
+
+    tok = f"in={_safe_int(u.get('input_tokens'))}/cached={cached}/out={out_tok}"
+    if reasoning_tok > 0:
+        tok += f"/reasoning={reasoning_tok}"
+    return text, f"[{model} | {ms}ms | {tok}]"
 
 
 def tool_ask_model(args: dict[str, Any]) -> str:

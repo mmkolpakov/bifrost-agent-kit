@@ -229,6 +229,116 @@ class TestMcpRolesAndAnthropicTruncation(unittest.TestCase):
                 self.assertEqual(parts[1]["type"], "image_url")
                 self.assertTrue(parts[1]["image_url"]["url"].startswith("data:image/png;base64,"))
 
+    def test_responses_and_chat_truncation_and_reasoning_warnings(self) -> None:
+        # 1. OpenAI Responses status=incomplete with max_output_tokens + reasoning exhaustion (empty visible text)
+        inc_empty = {
+            "status": "incomplete",
+            "incomplete_details": {"reason": "max_output_tokens"},
+            "output": [{"type": "reasoning", "summary": []}],
+            "usage": {
+                "input_tokens": 1200,
+                "output_tokens": 8192,
+                "output_tokens_details": {"reasoning_tokens": 8192},
+            },
+        }
+        with mock.patch.object(mcp_server, "_http_json", return_value=inc_empty) as m_http:
+            text, footer = mcp_server._call_responses(
+                "gw/qwen4-max", "audit", [{"role": "user", "content": "audit"}], None, "low", 8192, None, 30
+            )
+            self.assertEqual(m_http.call_args.kwargs["body"]["max_output_tokens"], 8192)
+            self.assertIn("WARNING: response incomplete", text)
+            self.assertIn("reason='max_output_tokens'", text)
+            self.assertIn("max_output_tokens=8192", text)
+            self.assertIn("reasoning_tokens=8192", text)
+            self.assertIn("/reasoning=8192", footer)
+
+        # 2. OpenAI Responses status=completed but empty visible text with reasoning tokens
+        silent_empty = {
+            "status": "completed",
+            "output": [],
+            "usage": {
+                "input_tokens": 500,
+                "output_tokens": 12000,
+                "output_tokens_details": {"reasoning_tokens": 12000},
+            },
+        }
+        with mock.patch.object(mcp_server, "_http_json", return_value=silent_empty) as m_http:
+            text2, footer2 = mcp_server._call_responses(
+                "gw/kimi-k3.1-pro", "prove", [{"role": "user", "content": "prove"}], None, "high", None, None, 30
+            )
+            # Omitted max_tokens must stay omitted on /responses
+            self.assertNotIn("max_output_tokens", m_http.call_args.kwargs["body"])
+            self.assertIn("WARNING: empty visible output", text2)
+            self.assertIn("reasoning_tokens=12000", text2)
+            self.assertIn("/reasoning=12000", footer2)
+
+        # 3. OpenAI Responses partial text + incomplete preserves text and appends warning
+        inc_partial = {
+            "status": "incomplete",
+            "incomplete_details": {"reason": "max_output_tokens"},
+            "output_text": "Partial proof step",
+            "usage": {"input_tokens": 300, "output_tokens": 4096, "output_tokens_details": {"reasoning_tokens": 3500}},
+        }
+        with mock.patch.object(mcp_server, "_http_json", return_value=inc_partial):
+            text3, _ = mcp_server._call_responses(
+                "gw/kimi-k3.1-pro", "prove", [{"role": "user", "content": "prove"}], None, "high", 4096, None, 30
+            )
+            self.assertIn("Partial proof step", text3)
+            self.assertIn("WARNING: response incomplete", text3)
+
+        # 4. OpenAI Chat finish_reason=length parity + reasoning_tokens footer
+        chat_trunc = {
+            "choices": [{"finish_reason": "length", "message": {"content": "Cut chat reply"}}],
+            "usage": {
+                "prompt_tokens": 200,
+                "completion_tokens": 1024,
+                "completion_tokens_details": {"reasoning_tokens": 900},
+            },
+        }
+        with mock.patch.object(mcp_server, "_http_json", return_value=chat_trunc):
+            ctext, cfooter = mcp_server._call_chat(
+                "gw-chat/model", [{"role": "user", "content": "hi"}], None, "medium", 1024, None, 30
+            )
+            self.assertIn("Cut chat reply", ctext)
+            self.assertIn("finish_reason='length'", ctext)
+            self.assertIn("reasoning_tokens=900", ctext)
+            self.assertIn("/reasoning=900", cfooter)
+
+        # 5. Normal completed response with 0 reasoning tokens stays clean (no warning, no /reasoning=0)
+        ok_resp = {
+            "status": "completed",
+            "output_text": "All good",
+            "usage": {"input_tokens": 100, "output_tokens": 20, "output_tokens_details": {"reasoning_tokens": 0}},
+        }
+        with mock.patch.object(mcp_server, "_http_json", return_value=ok_resp):
+            ok_text, ok_footer = mcp_server._call_responses(
+                "gw/model", "hi", [{"role": "user", "content": "hi"}], None, None, None, None, 30
+            )
+            self.assertEqual(ok_text, "All good")
+            self.assertNotIn("WARNING", ok_text)
+            self.assertNotIn("/reasoning=", ok_footer)
+
+        # 6. Malformed/non-dict usage, details, choices, and non-numeric counts never crash
+        malformed_chat = {
+            "choices": {"bad": True},
+            "usage": {"prompt_tokens": "bad", "prompt_tokens_details": ["x"], "completion_tokens": "12", "completion_tokens_details": "bad"},
+        }
+        with mock.patch.object(mcp_server, "_http_json", return_value=malformed_chat):
+            m_ctext, m_cfooter = mcp_server._call_chat("gw-chat/m", [{"role": "user", "content": "hi"}], None, None, None, None, 30)
+            self.assertIn("WARNING: empty visible output", m_ctext)
+            self.assertIn("in=0/cached=0/out=12", m_cfooter)
+
+        malformed_resp = {
+            "status": "incomplete",
+            "incomplete_details": "not-a-dict",
+            "output_text": "",
+            "usage": {"input_tokens": None, "input_tokens_details": "bad", "output_tokens": "bad", "output_tokens_details": ["bad"]},
+        }
+        with mock.patch.object(mcp_server, "_http_json", return_value=malformed_resp):
+            m_rtext, m_rfooter = mcp_server._call_responses("gw/m", "hi", [{"role": "user", "content": "hi"}], None, None, None, None, 30)
+            self.assertIn("WARNING: response incomplete", m_rtext)
+            self.assertIn("in=0/cached=0/out=0", m_rfooter)
+
 
 class TestRolesBenchAndObservability(unittest.TestCase):
     def test_static_graders_pass_and_reject(self) -> None:
