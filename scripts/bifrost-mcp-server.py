@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Provider-agnostic local stdio MCP bridge for MaximHQ Bifrost."""
+"""Provider-agnostic local stdio MCP bridge for Bifrost."""
 
 from __future__ import annotations
 
@@ -31,6 +31,10 @@ BIFROST_LOGS_DB = os.path.expanduser(
 BIFROST_POLICY_PATH = os.path.expanduser(
     os.environ.get("BIFROST_POLICY_PATH", os.path.join(BIFROST_DIR, "ai-providers-policy.md"))
 )
+BIFROST_ROLES_PATH = os.path.expanduser(
+    os.environ.get("BIFROST_ROLES_PATH", os.path.join(BIFROST_DIR, "roles.json"))
+)
+DEFAULT_ANTHROPIC_MAX_TOKENS = 16384
 CODEX_BIN = os.path.expanduser(os.environ.get("CODEX_BIN", "~/.local/bin/codex"))
 
 ANTHROPIC_PROVIDERS = {
@@ -45,15 +49,16 @@ CHAT_PROVIDERS = {
 }
 
 SERVER_NAME = "bifrost-models"
-SERVER_VERSION = "1.2.0"
+SERVER_VERSION = "1.3.0"
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
 
 DEFAULT_SERVER_INSTRUCTIONS = (
-    f"Local stdio MCP bridge to MaximHQ Bifrost ({BIFROST_BASE_URL}). "
+    f"Local stdio MCP bridge to Bifrost ({BIFROST_BASE_URL}). "
     "Use list_models to discover available <provider>/<model> slugs dynamically, "
-    "ask_model for a single call, compare_models for parallel second opinions, "
+    "ask_model (by model slug or abstract role from roles.json) for a single call, "
+    "compare_models (by models or roles) for parallel second opinions, "
     "run_codex_task to delegate coding tasks to local Codex CLI, and "
-    "bifrost_status to inspect gateway health, budgets, and recent usage."
+    "bifrost_status to inspect gateway health, roles, budgets, and recent usage."
 )
 
 _DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -74,11 +79,12 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "ask_model",
-        "description": "Send a single-turn or multi-turn prompt to any model routed through local Bifrost (auto-selects OpenAI Responses, Chat Completions, or Anthropic Messages by provider prefix).",
+        "description": "Send a single-turn or multi-turn prompt to any model routed through local Bifrost (specify either an explicit 'model' slug or an abstract 'role' from ~/.config/bifrost/roles.json).",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "model": {"type": "string", "description": "Model slug including provider prefix, e.g. '<provider>/<model>'."},
+                "model": {"type": "string", "description": "Model slug including provider prefix, e.g. '<provider>/<model>' (optional if 'role' is set)."},
+                "role": {"type": "string", "description": "Abstract role name from ~/.config/bifrost/roles.json (e.g. 'scout', 'worker', 'critic', 'auditor', 'architect', 'editor')."},
                 "prompt": {"type": "string", "description": "Single user prompt (used if messages is omitted)."},
                 "messages": {
                     "type": "array",
@@ -98,24 +104,24 @@ TOOLS: list[dict[str, Any]] = [
                 "temperature": {"type": "number"},
                 "timeout_s": {"type": "integer", "default": 180},
             },
-            "required": ["model"],
             "additionalProperties": False,
         },
     },
     {
         "name": "compare_models",
-        "description": "Query 2 to 4 Bifrost models in parallel on the same prompt and return responses side by side.",
+        "description": "Query 2 to 6 Bifrost models or abstract roles in parallel on the same prompt and return responses side by side.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "models": {"type": "array", "items": {"type": "string"}, "minItems": 2, "maxItems": 4},
+                "models": {"type": "array", "items": {"type": "string"}, "minItems": 2, "maxItems": 6},
+                "roles": {"type": "array", "items": {"type": "string"}, "minItems": 2, "maxItems": 6, "description": "Abstract role names from ~/.config/bifrost/roles.json (alternative to 'models')."},
                 "prompt": {"type": "string"},
                 "system": {"type": "string"},
                 "reasoning_effort": {"type": "string", "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max"]},
                 "max_tokens": {"type": "integer"},
                 "timeout_s": {"type": "integer", "default": 180},
             },
-            "required": ["models", "prompt"],
+            "required": ["prompt"],
             "additionalProperties": False,
         },
     },
@@ -126,13 +132,14 @@ TOOLS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "prompt": {"type": "string"},
-                "model": {"type": "string", "description": "Model slug (<provider>/<model>)."},
+                "model": {"type": "string", "description": "Model slug (<provider>/<model>), optional if 'role' is set."},
+                "role": {"type": "string", "description": "Abstract role name from ~/.config/bifrost/roles.json."},
                 "workdir": {"type": "string"},
                 "sandbox": {"type": "string", "enum": ["read-only", "workspace-write"], "default": "read-only"},
                 "reasoning_effort": {"type": "string", "enum": ["low", "medium", "high", "xhigh", "max"]},
                 "timeout_s": {"type": "integer", "default": 240},
             },
-            "required": ["prompt", "model"],
+            "required": ["prompt"],
             "additionalProperties": False,
         },
     },
@@ -315,6 +322,41 @@ def _provider_protocol(model: str) -> str:
     return "responses"
 
 
+def _load_roles(path: str | None = None) -> dict[str, dict[str, Any]]:
+    rp = path or BIFROST_ROLES_PATH
+    if not os.path.isfile(rp):
+        return {}
+    try:
+        with open(rp, encoding="utf-8") as fh:
+            raw = json.load(fh)
+        roles = raw.get("roles") if isinstance(raw, dict) else None
+        return roles if isinstance(roles, dict) else {}
+    except Exception:
+        return {}
+
+
+def _resolve_target(
+    model: str | None,
+    role: str | None,
+    reasoning_effort: str | None = None,
+    roles_path: str | None = None,
+) -> tuple[str, str | None, str | None]:
+    m = str(model or "").strip()
+    r = str(role or "").strip()
+    if m:
+        return m, reasoning_effort, None
+    if not r:
+        raise ValueError("Provide either 'model' or 'role'.")
+    roles = _load_roles(roles_path)
+    spec = roles.get(r)
+    if not isinstance(spec, dict) or not spec.get("model"):
+        known = ", ".join(sorted(roles.keys())) or "(none configured)"
+        raise ValueError(f"Unknown role {r!r} in {roles_path or BIFROST_ROLES_PATH}. Available: {known}")
+    resolved_model = str(spec["model"]).strip()
+    resolved_eff = reasoning_effort or (str(spec.get("reasoning_effort") or "").strip() or None)
+    return resolved_model, resolved_eff, r
+
+
 def _call_anthropic(
     model: str,
     msgs: list[dict[str, str]],
@@ -333,9 +375,10 @@ def _call_anthropic(
     if not anth_msgs:
         raise ValueError("Anthropic Messages requires at least one non-system message.")
 
+    eff_max_tokens = int(max_tokens) if max_tokens is not None else DEFAULT_ANTHROPIC_MAX_TOKENS
     payload: dict[str, Any] = {
         "model": model,
-        "max_tokens": int(max_tokens) if max_tokens is not None else 8192,
+        "max_tokens": eff_max_tokens,
         "messages": anth_msgs,
     }
     if sys_parts:
@@ -348,6 +391,7 @@ def _call_anthropic(
     resp = _http_json("POST", url, body=payload, headers={"anthropic-version": "2023-06-01"}, timeout_s=timeout_s)
     ms = int((time.monotonic() - t0) * 1000)
 
+    stop = resp.get("stop_reason") or ""
     text = _extract_text_blocks(resp.get("content"))
     if not text and isinstance(resp.get("content"), list):
         thinking_parts = [
@@ -356,8 +400,9 @@ def _call_anthropic(
             if isinstance(b, dict) and b.get("type") == "thinking" and isinstance(b.get("thinking"), str)
         ]
         if thinking_parts:
-            stop = resp.get("stop_reason") or "unknown"
-            text = f"(only thinking tokens before stop_reason={stop!r}; raise max_tokens)\n\n" + "".join(thinking_parts)[:1500]
+            text = f"(only thinking tokens before stop_reason={stop or 'unknown'!r}; raise max_tokens above {eff_max_tokens})\n\n" + "".join(thinking_parts)[:1500]
+    elif stop == "max_tokens":
+        text = f"{text.rstrip()}\n\n[WARNING: output truncated at stop_reason='max_tokens' (max_tokens={eff_max_tokens}); thinking + text exhausted the budget — raise max_tokens.]"
 
     u = resp.get("usage") or {}
     tok = f"in={u.get('input_tokens', 0)}"
@@ -451,9 +496,7 @@ def _call_responses(
 
 
 def tool_ask_model(args: dict[str, Any]) -> str:
-    model = str(args.get("model") or "").strip()
-    if not model:
-        raise ValueError("Missing required parameter: model")
+    model, effort, used_role = _resolve_target(args.get("model"), args.get("role"), args.get("reasoning_effort"))
     msgs = _normalize_messages(args.get("prompt"), args.get("messages"))
     if not msgs:
         raise ValueError("Provide either 'prompt' or a non-empty 'messages' array.")
@@ -463,16 +506,32 @@ def tool_ask_model(args: dict[str, Any]) -> str:
     if proto == "anthropic":
         text, footer = _call_anthropic(model, msgs, args.get("system"), args.get("max_tokens"), args.get("temperature"), timeout_s)
     elif proto == "chat":
-        text, footer = _call_chat(model, msgs, args.get("system"), args.get("reasoning_effort"), args.get("max_tokens"), args.get("temperature"), timeout_s)
+        text, footer = _call_chat(model, msgs, args.get("system"), effort, args.get("max_tokens"), args.get("temperature"), timeout_s)
     else:
-        text, footer = _call_responses(model, args.get("prompt"), msgs, args.get("system"), args.get("reasoning_effort"), args.get("max_tokens"), args.get("temperature"), timeout_s)
+        text, footer = _call_responses(model, args.get("prompt"), msgs, args.get("system"), effort, args.get("max_tokens"), args.get("temperature"), timeout_s)
+    if used_role:
+        footer = f"[role={used_role}] {footer}"
     return f"{text.strip() if text else '(empty response)'}\n\n{footer}"
 
 
 def tool_compare_models(args: dict[str, Any]) -> str:
     models = args.get("models")
-    if not isinstance(models, list) or not (2 <= len(models) <= 4):
-        raise ValueError("'models' must be a list of 2 to 4 model slugs.")
+    roles = args.get("roles")
+    targets: list[tuple[str, dict[str, Any]]] = []
+    if isinstance(roles, list) and roles:
+        if not (2 <= len(roles) <= 6):
+            raise ValueError("'roles' must be a list of 2 to 6 role names.")
+        for r in roles:
+            rn = str(r).strip()
+            targets.append((f"role:{rn}", {"role": rn}))
+    elif isinstance(models, list) and models:
+        if not (2 <= len(models) <= 6):
+            raise ValueError("'models' must be a list of 2 to 6 model slugs.")
+        for m in models:
+            ms = str(m).strip()
+            targets.append((ms, {"model": ms}))
+    else:
+        raise ValueError("Provide either 'models' or 'roles' (2 to 6 items).")
     prompt = str(args.get("prompt") or "")
     if not prompt:
         raise ValueError("Missing required parameter: prompt")
@@ -484,25 +543,25 @@ def tool_compare_models(args: dict[str, Any]) -> str:
         "timeout_s": int(args.get("timeout_s") or 180),
     }
 
-    def _run_one(slug: str) -> str:
+    def _run_one(extra: dict[str, Any]) -> str:
         try:
-            return tool_ask_model({**shared, "model": str(slug).strip()})
+            return tool_ask_model({**shared, **extra})
         except Exception as exc:
             return f"ERROR: {exc}"
 
     results: dict[int, str] = {}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(models))) as pool:
-        fmap = {pool.submit(_run_one, m): i for i, m in enumerate(models)}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(targets))) as pool:
+        fmap = {pool.submit(_run_one, extra): i for i, (_, extra) in enumerate(targets)}
         for fut in concurrent.futures.as_completed(fmap):
             results[fmap[fut]] = fut.result()
-    return "\n\n---\n\n".join(f"## {m}\n\n{results[i]}" for i, m in enumerate(models))
+    return "\n\n---\n\n".join(f"## {label}\n\n{results[i]}" for i, (label, _) in enumerate(targets))
 
 
 def tool_run_codex_task(args: dict[str, Any]) -> str:
     prompt = str(args.get("prompt") or "")
-    model = str(args.get("model") or "").strip()
-    if not prompt or not model:
-        raise ValueError("Both 'prompt' and 'model' are required.")
+    if not prompt:
+        raise ValueError("Missing required parameter: prompt")
+    model, effort, _ = _resolve_target(args.get("model"), args.get("role"), args.get("reasoning_effort"))
     workdir = os.path.expanduser(str(args.get("workdir") or os.getcwd()))
     sandbox = str(args.get("sandbox") or "read-only")
     if sandbox not in ("read-only", "workspace-write"):
@@ -512,8 +571,8 @@ def tool_run_codex_task(args: dict[str, Any]) -> str:
         raise FileNotFoundError(f"Codex executable not found: {CODEX_BIN}")
 
     cmd = [CODEX_BIN, "exec", "-m", model, "-s", sandbox, "-C", workdir, "--skip-git-repo-check"]
-    if args.get("reasoning_effort"):
-        cmd.extend(["-c", f'model_reasoning_effort="{args["reasoning_effort"]}"'])
+    if effort:
+        cmd.extend(["-c", f'model_reasoning_effort="{effort}"'])
     cmd.append(prompt)
 
     env = os.environ.copy()
@@ -547,6 +606,16 @@ def tool_bifrost_status(args: dict[str, Any]) -> str:
         lines.append(f"Gateway: OK ({url} -> HTTP 200, {len(data.get('data') or [])} models)")
     except Exception as exc:
         lines.append(f"Gateway: ERROR ({exc})")
+
+    roles = _load_roles()
+    lines.extend(["", f"Roles ({BIFROST_ROLES_PATH}):"])
+    if roles:
+        for rname, spec in roles.items():
+            if isinstance(spec, dict):
+                fam = f" [{spec.get('family')}]" if spec.get("family") else ""
+                lines.append(f"  - {rname}: {spec.get('model')}{fam}")
+    else:
+        lines.append("  (none configured)")
 
     lines.extend(["", "Budgets:"])
     try:

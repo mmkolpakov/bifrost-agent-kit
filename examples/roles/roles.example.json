@@ -1,0 +1,42 @@
+{
+  "schema_version": 1,
+  "description": "Abstract role-to-model mapping (Layer 3). Swap models here without editing skills or scripts. Keep family(worker) != family(critic).",
+  "roles": {
+    "scout": {
+      "model": "openai-fast/replace-with-cheap-model",
+      "family": "family-a",
+      "reasoning_effort": "low",
+      "purpose": "High-volume repo scans, log/abstract screening, onboarding checks"
+    },
+    "worker": {
+      "model": "openai-fast/replace-with-cheap-model",
+      "family": "family-a",
+      "reasoning_effort": "medium",
+      "purpose": "Bulk code edits and Best-of-N candidate generation behind a deterministic verifier"
+    },
+    "critic": {
+      "model": "openai-logic/replace-with-second-family-model",
+      "family": "family-b",
+      "reasoning_effort": "medium",
+      "purpose": "Cross-family logic, contract, and edge-case review"
+    },
+    "auditor": {
+      "model": "openai-sec/replace-with-security-model",
+      "family": "family-c",
+      "reasoning_effort": "medium",
+      "purpose": "Security, permissions, shell/infra blast-radius audit"
+    },
+    "architect": {
+      "model": "openai-primary/replace-with-frontier-coder",
+      "family": "family-d",
+      "reasoning_effort": "high",
+      "purpose": "System invariants, architecture, complex refactors without tests"
+    },
+    "editor": {
+      "model": "anthropic-primary/replace-with-frontier-editor",
+      "family": "family-e",
+      "reasoning_effort": "high",
+      "purpose": "Hostile anti-bloat Red-Team, prose/API taste (use sparingly on major PRs)"
+    }
+  }
+}

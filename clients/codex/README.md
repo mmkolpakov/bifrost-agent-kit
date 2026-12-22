@@ -46,6 +46,7 @@ Each catalog entry emits both `context_window`, `max_context_window` (`>= contex
   sudo install -m 755 "$HOME/.local/bin/ai-skills-sync" /usr/local/bin/ai-skills-sync
   ```
   Each Linux user then runs `ai-skills-sync --profiles ...` or `--enable <skill>` without `sudo` (default profile `none` = zero forced skills). Optionally append `presets/skills/AGENTS-skills-guardrail.md` below the `sync-ai-policy` block in `~/.codex/AGENTS.md`. Note: third-party skill repositories, `npx -y`, and `uv` packages are external upstream dependencies not audited or endorsed by this repository.
+- **Abstract role profiles (Layer 3, optional):** edit `~/.config/bifrost/roles.json` (seeded from `examples/roles/roles.example.json`) and run `bifrost-sync-roles` to populate `[profiles.<role>]` in `~/.codex/config.toml` (e.g. `codex exec -p worker`, `codex exec -p critic`, `codex exec -p auditor`) without hardcoding model IDs in skills or scripts. Keep `family(worker) != family(critic)` for cross-family review.
 
 ## Adaptive Health Layer (No Permanent Bans)
 

@@ -1,6 +1,6 @@
 # bifrost-agent-kit
 
-Configuration templates, client wrappers, a local MCP bridge, and SSOT policy sync for running coding agents (Codex CLI/Desktop, Claude Code, Antigravity) through a single local [MaximHQ Bifrost](https://github.com/maximhq/bifrost) gateway on Linux.
+Configuration templates, client wrappers, a local MCP bridge, and SSOT policy sync for running coding agents (Codex CLI/Desktop, Claude Code, and MCP clients) through a single local [Bifrost](https://github.com/maximhq/bifrost) gateway on Linux.
 
 For session backup, cross-machine restore, and cross-agent handoff, see the companion repository [agent-session-kit](https://github.com/mmkolpakov/agent-session-kit).
 
@@ -42,19 +42,21 @@ presets/                    # Vendor-neutral protocol templates + multi-user Age
 examples/
   providers/                # Generic multi-protocol template + 3 gateway examples (see disclaimer)
   policy/                   # Starter SSOT policy template
+  roles/                    # Layer 3 abstract role-to-model mapping (scout/worker/critic/auditor/architect/editor)
 clients/
   codex/                    # Codex CLI/Desktop preset: config snippet, NO_PROXY wrappers, README
   antigravity/              # mcp_config.json snippet
   claude-code/              # settings.json snippet
 scripts/
-  bifrost-mcp-server.py     # Stdio MCP server (list_models, ask_model, compare_models, run_codex_task, bifrost_status)
+  bifrost-mcp-server.py     # Stdio MCP server (list_models, ask_model, compare_models, run_codex_task, bifrost_status; supports role=)
   bifrost_health.py         # Ephemeral TTL health store (~/.cache/bifrost/health.json) + logs.db passive ingest
   probe-models.py           # Live probe for Responses/Anthropic, stream+tools, reasoning.effort (+ --save-health)
   sync-codex-catalog.py     # Provider-agnostic Codex catalog sync (TTL health, --notify, --restart-app, context scaling)
+  sync-roles.py             # Syncs ~/.config/bifrost/roles.json -> Codex [profiles.<role>] with family-diversity check
   ai-skills-sync.py         # Multi-user declarative Agent Skills sync (Codex & Claude Code, shared store + opt-in profiles)
   sync-ai-policy.py         # Atomic SSOT sync + --check drift/secret check
   doctor.py                 # Permissions, service, HTTP, governance, and 7-day cache check
-tests/                      # Synthetic unittest suite for health TTL, catalog sync, and multi-user skills sync
+tests/                      # Synthetic unittest suite for health TTL, catalog sync, skills sync, roles, and MCP
 systemd/                    # User service + 30m catalog sync timer templates
 install.sh                  # Zero-sudo installer to ~/.local/bin and ~/.config/bifrost
 ```
@@ -114,10 +116,17 @@ Session pack/restore, redacted Git archives, and cross-agent handoff live in a s
 | `504 request timed out` at 120s on reasoning models | Provider `default_request_timeout_in_seconds` too low | Set `default_request_timeout_in_seconds: 300`, keep `max_retries: 1` |
 | `400` on `reasoning.effort: "ultra"` | Upstream Responses API max effort is `max` | Probe supported efforts with `bifrost-probe-models --efforts ...` |
 | `400 model_protocol_unsupported` on Claude | Claude model sent to an OpenAI provider prefix | Route via an Anthropic provider prefix + optional CEL redirect rule |
-| Empty answer from Anthropic thinking model via MCP | `max_tokens` too small for thinking + text | Leave `max_tokens` unset (defaults to `8192`) or pass a larger value |
+| Empty or truncated answer from Anthropic thinking model via MCP | `max_tokens` too small for thinking + text | Leave `max_tokens` unset (defaults to `16384`) or pass a larger value; MCP warns on `stop_reason='max_tokens'` |
+
+## Layer Separation
+
+To avoid mixing plumbing, methodologies, and model churn:
+1. **Layer 1 — Gateway & Tools:** Bifrost config, MCP bridge, TTL health (`~/.config/bifrost/config.json`, `bifrost-sync-codex-catalog`).
+2. **Layer 2 — Agent Skills:** Model-agnostic methodologies (`ai-skills-sync` + `skills.lock`); skills never reference vendor model IDs.
+3. **Layer 3 — Abstract Role Bindings (optional):** `~/.config/bifrost/roles.json` maps abstract roles (`scout`, `worker`, `critic`, `auditor`, `architect`, `editor`) to current models. Run `bifrost-sync-roles` to generate native Codex `[profiles.<role>]` blocks (`codex exec -p worker`) and resolve `role=` in `bifrost-mcp-server`.
 
 ## Disclaimer and License
 
-This project is not affiliated with OpenAI, Anthropic, Google, MaximHQ, or any third-party API gateway. Provider names, model names, prices, and availability change over time. Use this tooling only with accounts, keys, and endpoints you are authorized to use under their respective terms of service.
+This project is not affiliated with OpenAI, Anthropic, Google, the Bifrost maintainers, or any third-party API gateway. Provider names, model names, prices, and availability change over time. Use this tooling only with accounts, keys, and endpoints you are authorized to use under their respective terms of service.
 
 Licensed under the [Apache License 2.0](LICENSE). Retain the [NOTICE](NOTICE) attribution when redistributing or building derivative works.

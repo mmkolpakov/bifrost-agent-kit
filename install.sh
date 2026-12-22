@@ -16,6 +16,7 @@ install -m 755 "$REPO_DIR/scripts/bifrost-mcp-server.py" "$BIN_DIR/bifrost-mcp-s
 install -m 755 "$REPO_DIR/scripts/sync-ai-policy.py" "$BIN_DIR/sync-ai-policy"
 install -m 755 "$REPO_DIR/scripts/probe-models.py" "$BIN_DIR/bifrost-probe-models"
 install -m 755 "$REPO_DIR/scripts/sync-codex-catalog.py" "$BIN_DIR/bifrost-sync-codex-catalog"
+install -m 755 "$REPO_DIR/scripts/sync-roles.py" "$BIN_DIR/bifrost-sync-roles"
 install -m 755 "$REPO_DIR/scripts/ai-skills-sync.py" "$BIN_DIR/ai-skills-sync"
 install -m 755 "$REPO_DIR/scripts/doctor.py" "$BIN_DIR/bifrost-doctor"
 install -m 700 "$REPO_DIR/bifrost/run-bifrost.sh" "$BIFROST_DIR/run-bifrost.sh"
@@ -45,6 +46,11 @@ fi
 if [[ ! -f "$BIFROST_DIR/ai-providers-policy.md" ]]; then
   install -m 644 "$REPO_DIR/examples/policy/ai-providers-policy.example.md" "$BIFROST_DIR/ai-providers-policy.md"
   echo "Created $BIFROST_DIR/ai-providers-policy.md from example."
+fi
+
+if [[ ! -f "$BIFROST_DIR/roles.json" ]]; then
+  install -m 644 "$REPO_DIR/examples/roles/roles.example.json" "$BIFROST_DIR/roles.json"
+  echo "Created $BIFROST_DIR/roles.json from example."
 fi
 
 AI_SKILLS_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/ai"
