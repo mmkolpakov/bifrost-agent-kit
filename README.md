@@ -89,7 +89,7 @@ scripts/
   probe-models.py           # Live probe for Responses/Anthropic, stream+tools, reasoning.effort (+ --save-health; CLI: `bifrost-probe-models`)
   sync-codex-catalog.py     # Provider-agnostic Codex catalog sync (cooldown health, --notify, --restart-app, context scaling; CLI: `bifrost-sync-codex-catalog`)
   sync-roles.py             # Syncs ~/.config/bifrost/roles.json -> Codex ~/.codex/<role>.config.toml (0.178+; --legacy-inline for <0.178) + headless JSON resolver (`bifrost-sync-roles`, `bifrost-resolve-role`)
-  roles-bench.py            # Zero-exec static 5-task smoke eval + read-only logs.db role observability report (CLI: `bifrost-roles-bench`)
+  roles-bench.py            # Zero-exec static 5-task smoke eval + read-only logs.db role (tagged+inferred) & Top Tools observability report (CLI: `bifrost-roles-bench`)
   ai-skills-sync.py         # Multi-user declarative Agent Skills sync (Codex & Claude Code, shared store + opt-in profiles)
   sync-ai-policy.py         # Atomic SSOT sync + --check drift/secret check
   doctor.py                 # Permissions, service, HTTP, governance, and 7-day cache check
