@@ -1,0 +1,5 @@
+## Skills Scope Guardrail (Composable Engineering + Research)
+- Prefer `superpowers` (`brainstorming`, `writing-plans`, `test-driven-development`, `systematic-debugging`, `requesting-code-review`) for software/UI/infra delivery, and `ARIS` (`idea-discovery`, `paper-plan`, `proof-writer`, `proof-checker`, `lean-formalize`, `citation-audit`, `paper-claim-audit`, `kill-argument`) for research, literature review, papers, or formal proofs.
+- Hybrid tasks (scientific UIs, proof-carrying/verified code like Rattle/Lean, numerical verifiers) freely combine skills from both sets; keep a single lead plan/checklist so workflows do not duplicate each other.
+- Skip heavy planning ceremonies for trivial edits (< ~30 lines), config/typo/doc tweaks, or when a repository's `AGENTS.md` already defines its own workflow (still invoke domain/verification skills such as `proof-checker` when relevant).
+- Project `AGENTS.md` and direct user instructions override any skill; act directly without ceremony when skipping a skill on a small task.

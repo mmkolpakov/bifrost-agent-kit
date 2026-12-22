@@ -116,6 +116,7 @@ def build_catalog_entries(
     health_store: dict[str, Any],
     *,
     show_all: bool = False,
+    default_context_window: int = 0,
     now_ts: float | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
     now = time.time() if now_ts is None else now_ts
@@ -144,6 +145,10 @@ def build_catalog_entries(
         if eff_status == "degraded":
             desc += f" (temporarily degraded: {detail})"
 
+        max_cw = _infer_context_window(model_id, m)
+        cw = min(max_cw, default_context_window) if default_context_window > 0 else max_cw
+        prio = idx + 10000 if eff_status == "degraded" else idx
+
         merged.append(
             {
                 "slug": slug,
@@ -154,9 +159,10 @@ def build_catalog_entries(
                 "shell_type": "unified_exec",
                 "visibility": "list",
                 "supported_in_api": True,
-                "priority": idx,
+                "priority": prio,
                 "web_search_tool_type": "text",
-                "context_window": _infer_context_window(model_id, m),
+                "context_window": cw,
+                "max_context_window": max_cw,
                 "effective_context_window_percent": 95,
                 "input_modalities": _infer_modalities(model_id, m),
                 "service_tiers": [],
@@ -164,6 +170,52 @@ def build_catalog_entries(
         )
         stats["included"] += 1
     return merged, stats
+
+
+def send_desktop_notification(title: str, body: str) -> None:
+    if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DBUS_SESSION_BUS_ADDRESS")):
+        return
+    try:
+        subprocess.run(
+            ["notify-send", "-a", "Bifrost Catalog", "-u", "normal", title, body],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        )
+    except Exception:
+        pass
+
+
+def restart_desktop_app() -> None:
+    uid = str(os.getuid())
+    is_running = subprocess.run(
+        ["pgrep", "-u", uid, "-f", "/usr/lib/chatgpt/ChatGPT"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    ).returncode == 0
+    if not is_running:
+        return
+    for pat in ("/usr/lib/chatgpt/ChatGPT", "/usr/lib/chatgpt/resources/codex"):
+        subprocess.run(["pkill", "-u", uid, "-f", pat], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    deadline = time.time() + 5.0
+    while time.time() < deadline:
+        still_up = any(
+            subprocess.run(["pgrep", "-u", uid, "-f", pat], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+            for pat in ("/usr/lib/chatgpt/ChatGPT", "/usr/lib/chatgpt/resources/codex")
+        )
+        if not still_up:
+            break
+        time.sleep(0.25)
+    wrapper = os.path.expanduser("~/.local/bin/chatgpt")
+    launcher = wrapper if os.path.isfile(wrapper) and os.access(wrapper, os.X_OK) else "/usr/bin/chatgpt"
+    subprocess.Popen(
+        [launcher],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        stdin=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    print(f"Restarted Codex/ChatGPT desktop app + app-server via {launcher}.")
 
 
 def atomic_write_json(path: str, payload: dict[str, Any]) -> None:
@@ -217,14 +269,47 @@ def main() -> int:
         default=0,
         help="Skip sync if output catalog was updated fewer than N seconds ago.",
     )
+    parser.add_argument(
+        "--default-context-window",
+        type=int,
+        default=0,
+        help="Optional default context_window cap (e.g. 272000) while keeping max_context_window at full model capacity.",
+    )
+    parser.add_argument(
+        "--notify",
+        action="store_true",
+        help="Send a desktop notify-send alert when models enter or exit degraded TTL state.",
+    )
+    parser.add_argument(
+        "--restart-app",
+        action="store_true",
+        help="Restart running Codex/ChatGPT Desktop app and its codex app-server child to reload the catalog.",
+    )
     parser.add_argument("--timeout", type=int, default=15, help="HTTP timeout in seconds.")
     args = parser.parse_args()
+    if args.default_context_window < 0:
+        parser.error("--default-context-window must be >= 0")
 
     out_path = os.path.abspath(os.path.expanduser(args.out))
     if args.if_stale > 0 and os.path.isfile(out_path):
         age = time.time() - os.path.getmtime(out_path)
         if age < args.if_stale:
             return 0
+
+    prev_degraded: set[str] = set()
+    prev_payload: dict[str, Any] | None = None
+    if os.path.isfile(out_path):
+        try:
+            with open(out_path, encoding="utf-8") as fh:
+                prev_payload = json.load(fh)
+            prev_models = (prev_payload or {}).get("models") or []
+            prev_degraded = {
+                str(m.get("slug") or "")
+                for m in prev_models
+                if "[!" in str(m.get("display_name") or "")
+            }
+        except Exception:
+            pass
 
     req = urllib.request.Request(
         args.base_url.rstrip("/") + "/openai/v1/models",
@@ -243,16 +328,43 @@ def main() -> int:
         ingest_from_logs(health_store, args.logs_db)
         save_health(health_store, args.health)
 
-    merged, stats = build_catalog_entries(raw_models, health_store, show_all=args.show_all)
+    merged, stats = build_catalog_entries(
+        raw_models,
+        health_store,
+        show_all=args.show_all,
+        default_context_window=args.default_context_window,
+    )
     if not merged and os.path.isfile(out_path):
         print("Warning: 0 models left after sync; keeping previous catalog.", file=sys.stderr)
         return 1
 
-    atomic_write_json(out_path, {"models": merged})
+    new_payload = {"models": merged}
+    if prev_payload != new_payload:
+        atomic_write_json(out_path, new_payload)
+
+    if args.notify:
+        curr_degraded = {
+            str(m.get("slug") or "")
+            for m in merged
+            if "[!" in str(m.get("display_name") or "")
+        }
+        newly_down = sorted(curr_degraded - prev_degraded)
+        newly_up = sorted(prev_degraded - curr_degraded)
+        if newly_down or newly_up:
+            lines = []
+            if newly_down:
+                lines.append(f"Degraded ({len(newly_down)}): " + ", ".join(newly_down[:4]))
+            if newly_up:
+                lines.append(f"Recovered ({len(newly_up)}): " + ", ".join(newly_up[:4]))
+            lines.append("Codex Desktop reloads catalog after `bifrost-sync-codex-catalog --restart-app`.")
+            send_desktop_notification("Bifrost model health changed", "\n".join(lines))
+
     print(
         f"Wrote {out_path}: {stats['included']} models "
         f"(hidden_degraded={stats['hidden_degraded']}, skipped_non_chat={stats['skipped_non_chat']})."
     )
+    if args.restart_app:
+        restart_desktop_app()
     return 0
 
 

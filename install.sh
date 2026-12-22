@@ -16,6 +16,7 @@ install -m 755 "$REPO_DIR/scripts/bifrost-mcp-server.py" "$BIN_DIR/bifrost-mcp-s
 install -m 755 "$REPO_DIR/scripts/sync-ai-policy.py" "$BIN_DIR/sync-ai-policy"
 install -m 755 "$REPO_DIR/scripts/probe-models.py" "$BIN_DIR/bifrost-probe-models"
 install -m 755 "$REPO_DIR/scripts/sync-codex-catalog.py" "$BIN_DIR/bifrost-sync-codex-catalog"
+install -m 755 "$REPO_DIR/scripts/ai-skills-sync.py" "$BIN_DIR/ai-skills-sync"
 install -m 755 "$REPO_DIR/scripts/doctor.py" "$BIN_DIR/bifrost-doctor"
 install -m 700 "$REPO_DIR/bifrost/run-bifrost.sh" "$BIFROST_DIR/run-bifrost.sh"
 
@@ -46,8 +47,17 @@ if [[ ! -f "$BIFROST_DIR/ai-providers-policy.md" ]]; then
   echo "Created $BIFROST_DIR/ai-providers-policy.md from example."
 fi
 
-# 3. Install systemd --user service template
+AI_SKILLS_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/ai"
+mkdir -p "$AI_SKILLS_DIR"
+if [[ ! -f "$AI_SKILLS_DIR/skills.lock" ]]; then
+  install -m 644 "$REPO_DIR/presets/skills/skills.lock.example" "$AI_SKILLS_DIR/skills.lock"
+  echo "Created $AI_SKILLS_DIR/skills.lock from example."
+fi
+
+# 3. Install systemd --user service and catalog sync timer templates
 sed "s|__HOME__|$HOME|g" "$REPO_DIR/systemd/bifrost.service.template" > "$SYSTEMD_DIR/bifrost.service"
+sed "s|__HOME__|$HOME|g" "$REPO_DIR/systemd/bifrost-sync-catalog.service.template" > "$SYSTEMD_DIR/bifrost-sync-catalog.service"
+install -m 644 "$REPO_DIR/systemd/bifrost-sync-catalog.timer" "$SYSTEMD_DIR/bifrost-sync-catalog.timer"
 
 if command -v systemctl >/dev/null 2>&1; then
   systemctl --user daemon-reload || true

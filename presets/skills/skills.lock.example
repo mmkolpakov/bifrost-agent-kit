@@ -1,0 +1,6 @@
+# Declarative pinned Agent Skills lockfile (TSV: pack, profile, repo_url, commit_sha, skills_subdir, skills_filter)
+# Shared across Linux users via /usr/local/share/ai-skills (if exported) or ~/.local/share/ai/skills.
+# Sync per user: ai-skills-sync --list | ai-skills-sync --profiles dev,research,math
+superpowers	dev	https://github.com/obra/superpowers.git	522986dabe61efd8bee711a6ffe30df679cf6195	skills	*
+aris	research	https://github.com/wanshuiyin/Auto-claude-code-research-in-sleep.git	444b81d177284fd763db28c91db8f297952b0915	skills	idea-discovery,idea-discovery-robot,novelty-check,research-lit,arxiv,openalex,experiment-plan,ablation-planner,analyze-results,result-to-claim,paper-plan,paper-write,paper-claim-audit,citation-audit,kill-argument,rebuttal
+aris	math	https://github.com/wanshuiyin/Auto-claude-code-research-in-sleep.git	444b81d177284fd763db28c91db8f297952b0915	skills	formula-derivation,proof-writer,proof-checker,lean-formalize

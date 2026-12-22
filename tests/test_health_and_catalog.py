@@ -108,14 +108,24 @@ class TestCodexCatalogSync(unittest.TestCase):
         self.assertEqual(stats["skipped_non_chat"], 1)
         self.assertEqual(entries[0]["slug"], "gw-anthropic/claude-fable-5-2")
         self.assertEqual(entries[0]["context_window"], 1_000_000)
+        self.assertEqual(entries[0]["max_context_window"], 1_000_000)
 
-        # --show-all keeps degraded entry with badge
+        # --default-context-window caps default while keeping max_context_window at full model capacity
+        capped, _ = sync_codex_catalog.build_catalog_entries(
+            raw, store, show_all=False, default_context_window=272_000, now_ts=t0 + 60
+        )
+        self.assertEqual(capped[0]["context_window"], 272_000)
+        self.assertEqual(capped[0]["max_context_window"], 1_000_000)
+
+        # --show-all keeps degraded entry with badge and demotes priority (+10000)
         all_entries, stats_all = sync_codex_catalog.build_catalog_entries(
             raw, store, show_all=True, now_ts=t0 + 60
         )
         self.assertEqual(stats_all["included"], 2)
         flaky = next(e for e in all_entries if e["slug"] == "gw/flaky-model")
+        healthy = next(e for e in all_entries if e["slug"] == "gw-anthropic/claude-fable-5-2")
         self.assertIn("[!", flaky["display_name"])
+        self.assertGreater(flaky["priority"], healthy["priority"] + 5000)
 
         # After TTL expires, flaky model automatically re-appears even without --show-all
         recovered, stats_rec = sync_codex_catalog.build_catalog_entries(

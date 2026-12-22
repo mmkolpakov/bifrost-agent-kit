@@ -38,7 +38,7 @@ Antigravity       ──(stdio MCP bridge)──────┘         ├─�
 bifrost/
   config.template.json      # Generic Bifrost config (env.* placeholders, budgets, auth)
   run-bifrost.sh            # Sources ~/.config/bifrost/providers.d/*.env and enforces NO_PROXY
-presets/                    # Vendor-neutral protocol templates (openai, chat, anthropic-cached, local)
+presets/                    # Vendor-neutral protocol templates + multi-user Agent Skills lockfile/guardrail
 examples/
   providers/                # Generic multi-protocol template + 3 gateway examples (see disclaimer)
   policy/                   # Starter SSOT policy template
@@ -50,11 +50,12 @@ scripts/
   bifrost-mcp-server.py     # Stdio MCP server (list_models, ask_model, compare_models, run_codex_task, bifrost_status)
   bifrost_health.py         # Ephemeral TTL health store (~/.cache/bifrost/health.json) + logs.db passive ingest
   probe-models.py           # Live probe for Responses/Anthropic, stream+tools, reasoning.effort (+ --save-health)
-  sync-codex-catalog.py     # Provider-agnostic Codex CLI/Desktop catalog generator with adaptive TTL health
+  sync-codex-catalog.py     # Provider-agnostic Codex catalog sync (TTL health, --notify, --restart-app, context scaling)
+  ai-skills-sync.py         # Multi-user declarative Agent Skills sync (Codex & Claude Code, shared store + opt-in profiles)
   sync-ai-policy.py         # Atomic SSOT sync + --check drift/secret check
   doctor.py                 # Permissions, service, HTTP, governance, and 7-day cache check
-tests/                      # Synthetic unittest suite for adaptive health TTL and catalog generation
-systemd/                    # User service template
+tests/                      # Synthetic unittest suite for health TTL, catalog sync, and multi-user skills sync
+systemd/                    # User service + 30m catalog sync timer templates
 install.sh                  # Zero-sudo installer to ~/.local/bin and ~/.config/bifrost
 ```
 

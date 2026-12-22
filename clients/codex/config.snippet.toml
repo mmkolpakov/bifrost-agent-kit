@@ -3,6 +3,9 @@ model_reasoning_effort = "medium"
 model_provider = "bifrost"
 # Replace $HOME with your absolute home path after running `bifrost-sync-codex-catalog`
 model_catalog_json = "$HOME/.codex/bifrost-catalog.json"
+# Optional: override default context window (clamped by catalog `max_context_window`) or auto-compact limit:
+# model_context_window = 1000000
+# model_auto_compact_token_limit = 240000
 web_search = "disabled"
 
 [features]
@@ -13,3 +16,13 @@ name = "Bifrost"
 base_url = "http://127.0.0.1:8088/openai/v1"
 wire_api = "responses"
 supports_websockets = false
+
+# Optional companion MCP servers (all non-blocking with required = false)
+# [mcp_servers.context7]
+# url = "https://mcp.context7.com/mcp"
+# required = false
+#
+# [mcp_servers.chrome-devtools]
+# command = "npx"
+# args = ["-y", "chrome-devtools-mcp@1.17.0"]
+# required = false

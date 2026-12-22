@@ -1,0 +1,8 @@
+[Unit]
+Description=Sync Bifrost model catalog for Codex and notify on health transitions
+After=network-online.target bifrost.service
+Wants=network-online.target bifrost.service
+
+[Service]
+Type=oneshot
+ExecStart="__HOME__/.local/bin/bifrost-sync-codex-catalog" --from-logs --show-all --notify
