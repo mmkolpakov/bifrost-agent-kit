@@ -17,7 +17,7 @@
     "critic": {
       "model": "openai-logic/replace-with-reasoning-critic",
       "family": "family-c",
-      "reasoning_effort": "medium",
+      "reasoning_effort": "low",
       "purpose": "Cross-family logic, contract, edge-case, and proof-step review"
     },
     "auditor": {

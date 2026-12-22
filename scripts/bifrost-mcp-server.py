@@ -106,7 +106,7 @@ TOOLS: list[dict[str, Any]] = [
                 "reasoning_effort": {"type": "string", "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max"]},
                 "max_tokens": {"type": "integer"},
                 "temperature": {"type": "number"},
-                "timeout_s": {"type": "integer", "default": 180},
+                "timeout_s": {"type": "integer", "default": 240},
             },
             "additionalProperties": False,
         },
@@ -123,7 +123,7 @@ TOOLS: list[dict[str, Any]] = [
                 "system": {"type": "string"},
                 "reasoning_effort": {"type": "string", "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max"]},
                 "max_tokens": {"type": "integer"},
-                "timeout_s": {"type": "integer", "default": 180},
+                "timeout_s": {"type": "integer", "default": 240},
             },
             "required": ["prompt"],
             "additionalProperties": False,
@@ -532,7 +532,7 @@ def tool_ask_model(args: dict[str, Any]) -> str:
     if not msgs:
         raise ValueError("Provide either 'prompt' or a non-empty 'messages' array.")
     proto = _provider_protocol(model)
-    timeout_s = int(args.get("timeout_s") or 180)
+    timeout_s = int(args.get("timeout_s") or 240)
 
     if proto == "anthropic":
         text, footer = _call_anthropic(model, msgs, args.get("system"), args.get("max_tokens"), args.get("temperature"), timeout_s, role_tag=used_role)
@@ -573,7 +573,7 @@ def tool_compare_models(args: dict[str, Any]) -> str:
         "system": args.get("system"),
         "reasoning_effort": args.get("reasoning_effort"),
         "max_tokens": args.get("max_tokens"),
-        "timeout_s": int(args.get("timeout_s") or 180),
+        "timeout_s": int(args.get("timeout_s") or 240),
     }
 
     def _run_one(extra: dict[str, Any]) -> str:
