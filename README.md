@@ -151,10 +151,11 @@ Session pack/restore, redacted Git archives, and cross-agent handoff live in a s
 | `Direct IP access is not allowed` on `127.0.0.1:8088` | Ambient `HTTP_PROXY` intercepts loopback | Export `NO_PROXY=127.0.0.1,localhost,::1` and `no_proxy=$NO_PROXY` |
 | `0%` Anthropic prompt cache in Bifrost logs | Client omits `cache_control` markers | Use `presets/anthropic-cached.json` (`system` + `-1` injection points) |
 | `504 request timed out` on long reasoning / large prompts | Gateway timeout too low (`<300s`) or monolithic `20–50K` input on slow reasoning models | Set `default_request_timeout_in_seconds: 300`, keep `max_retries: 1`, and chunk long reasoning prompts to `5–7K` tokens (or use a native streaming client directly) |
+| `499 Request cancelled` at exact `120s` via Codex MCP | Codex CLI default MCP tool timeout (`120s`) cuts off slow reasoning calls | Set `tool_timeout_sec = 300` under `[mcp_servers.bifrost-models]` in `~/.codex/config.toml` |
 | `400` on `reasoning.effort: "ultra"` | Upstream Responses API max effort is `max` | Probe supported efforts with `bifrost-probe-models --efforts ...` |
 | `400 model_protocol_unsupported` on Claude | Claude model sent to an OpenAI provider prefix | Route via an Anthropic provider prefix + optional CEL redirect rule |
 | Empty or truncated answer from Anthropic thinking model via MCP | `max_tokens` too small (or direct caller passed a low `budget_tokens` alongside `max_tokens=16384`) | Leave `max_tokens` unset (MCP defaults to `16384`, `24576` on `high`/`xhigh`/`max`, or `8192` on `claude-3`/Haiku) and avoid pairing low `budget_tokens` with tight `max_tokens`; MCP warns on `stop_reason='max_tokens'` |
-| Empty or truncated answer from OpenAI Responses / Chat reasoning model (`qwen`, `kimi`, etc.) | Hidden `reasoning_tokens` exhausted `max_output_tokens` (can happen even on `effort="low"`) | Omit `max_tokens` by default (or pass `>= 16384` / `>= 20480` for heavy `high` proofs); MCP now surfaces `status='incomplete'`, `finish_reason='length'`, and `reasoning_tokens` warnings |
+| Empty or truncated answer from OpenAI Responses / Chat reasoning model | Hidden `reasoning_tokens` exhausted `max_output_tokens` (can happen even on `effort="low"`) | Omit `max_tokens` by default (or pass `>= 16384` / `>= 20480` for heavy `high` proofs); MCP surfaces `status='incomplete'`, `finish_reason='length'`, and `reasoning_tokens` warnings |
 
 ## Layer Separation
 

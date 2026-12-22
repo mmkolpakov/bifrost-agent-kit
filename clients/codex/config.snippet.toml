@@ -18,6 +18,10 @@ wire_api = "responses"
 supports_websockets = false
 
 # Optional companion MCP servers (all non-blocking with required = false)
+# [mcp_servers.bifrost-models]
+# command = "/home/you/.local/bin/bifrost-mcp-server"  # absolute path (TOML does not expand $HOME)
+# tool_timeout_sec = 300
+#
 # [mcp_servers.context7]
 # url = "https://mcp.context7.com/mcp"
 # required = false

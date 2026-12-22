@@ -1,6 +1,6 @@
 {
   "provider_id": "anthropic-cached-example",
-  "notes": "Injects Anthropic cache_control breakpoints on system and last message (-1) for clients that do not emit them.",
+  "notes": "Injects Anthropic cache_control breakpoints on system and last message (-1) for clients that do not emit them. Best for multi-turn/repeated prefixes; one-off cold prompts incur a cache-write premium without read-back.",
   "config": {
     "keys": [
       {
