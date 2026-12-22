@@ -39,8 +39,8 @@ BIFROST_POLICY_PATH = os.path.expanduser(
 BIFROST_ROLES_PATH = os.path.expanduser(
     os.environ.get("BIFROST_ROLES_PATH", os.path.join(BIFROST_DIR, "roles.json"))
 )
-DEFAULT_ANTHROPIC_MAX_TOKENS = 16384
-DEFAULT_ANTHROPIC_HIGH_MAX_TOKENS = 24576
+DEFAULT_ANTHROPIC_MAX_TOKENS = 24576
+DEFAULT_ANTHROPIC_HIGH_MAX_TOKENS = 40960
 DEFAULT_TIMEOUT_S = 300
 MAX_IMAGES_PER_CALL = 8
 MAX_IMAGE_BYTES = 10 * 1024 * 1024
@@ -59,7 +59,7 @@ CHAT_PROVIDERS = {
 }
 
 SERVER_NAME = "bifrost-models"
-SERVER_VERSION = "1.4.2"
+SERVER_VERSION = "1.4.3"
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
 
 DEFAULT_SERVER_INSTRUCTIONS = (
@@ -445,6 +445,23 @@ def _load_images(image_paths: list[str] | None) -> list[tuple[str, str]]:
     return loaded
 
 
+_ANTHROPIC_EFFORT_MAP = {
+    "minimal": "low",
+    "low": "low",
+    "medium": "medium",
+    "high": "high",
+    "xhigh": "high",
+    "max": "max",
+}
+
+
+def _anthropic_effort(model: str, reasoning_effort: str | None) -> str | None:
+    low = model.lower()
+    if "claude-3-" in low or "claude-3." in low or "haiku" in low:
+        return None
+    return _ANTHROPIC_EFFORT_MAP.get((reasoning_effort or "").strip().lower())
+
+
 def _default_anthropic_max_tokens(model: str, reasoning_effort: str | None = None) -> int:
     low = model.lower()
     if "claude-3-" in low or "claude-3." in low or "haiku" in low:
@@ -500,6 +517,9 @@ def _call_anthropic(
         payload["system"] = "\n\n".join(sys_parts)
     if temperature is not None:
         payload["temperature"] = float(temperature)
+    anth_eff = _anthropic_effort(model, reasoning_effort)
+    if anth_eff:
+        payload["output_config"] = {"effort": anth_eff}
 
     url = f"{BIFROST_BASE_URL}/anthropic/v1/messages"
     role_val = role_tag or "direct"

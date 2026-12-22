@@ -155,13 +155,19 @@ class TestMcpRolesAndAnthropicTruncation(unittest.TestCase):
             with self.assertRaises(ValueError):
                 mcp_server._resolve_target(None, "critic", None, str(bad_rp))
 
-    def test_anthropic_default_16384_and_partial_truncation_warning(self) -> None:
-        self.assertEqual(mcp_server.DEFAULT_ANTHROPIC_MAX_TOKENS, 16384)
-        self.assertEqual(mcp_server.DEFAULT_ANTHROPIC_HIGH_MAX_TOKENS, 24576)
+    def test_anthropic_defaults_effort_forwarding_and_partial_truncation_warning(self) -> None:
+        self.assertEqual(mcp_server.DEFAULT_ANTHROPIC_MAX_TOKENS, 24576)
+        self.assertEqual(mcp_server.DEFAULT_ANTHROPIC_HIGH_MAX_TOKENS, 40960)
         self.assertEqual(mcp_server.DEFAULT_TIMEOUT_S, 300)
         self.assertEqual(mcp_server._default_anthropic_max_tokens("gw-anthropic/claude-haiku-4-5", "high"), 8192)
-        self.assertEqual(mcp_server._default_anthropic_max_tokens("gw-anthropic/claude-fable-5-2", "medium"), 16384)
-        self.assertEqual(mcp_server._default_anthropic_max_tokens("gw-anthropic/claude-opus-5-5", "high"), 24576)
+        self.assertEqual(mcp_server._default_anthropic_max_tokens("gw-anthropic/claude-fable-5-2", "medium"), 24576)
+        self.assertEqual(mcp_server._default_anthropic_max_tokens("gw-anthropic/claude-opus-5-6", "high"), 40960)
+        self.assertIsNone(mcp_server._anthropic_effort("gw-anthropic/claude-haiku-5-5", "high"))
+        self.assertIsNone(mcp_server._anthropic_effort("gw-anthropic/claude-opus-5-6", "none"))
+        self.assertEqual(mcp_server._anthropic_effort("gw-anthropic/claude-opus-5-6", "minimal"), "low")
+        self.assertEqual(mcp_server._anthropic_effort("gw-anthropic/claude-opus-5-6", "medium"), "medium")
+        self.assertEqual(mcp_server._anthropic_effort("gw-anthropic/claude-opus-5-6", "xhigh"), "high")
+        self.assertEqual(mcp_server._anthropic_effort("gw-anthropic/claude-opus-5-6", "max"), "max")
         fake_resp = {
             "content": [
                 {"type": "thinking", "thinking": "long internal reasoning"},
@@ -171,16 +177,26 @@ class TestMcpRolesAndAnthropicTruncation(unittest.TestCase):
             "usage": {"input_tokens": 500, "output_tokens": 2500},
         }
         with mock.patch.object(mcp_server, "_http_json", return_value=fake_resp) as m_http:
-            text, footer = mcp_server._call_anthropic("gw-anthropic/claude-fable-5-2", [{"role": "user", "content": "hi"}], None, None, None, 30)
+            text, footer = mcp_server._call_anthropic(
+                "gw-anthropic/claude-opus-5-6",
+                [{"role": "user", "content": "hi"}],
+                None,
+                None,
+                None,
+                30,
+                reasoning_effort="medium",
+            )
             sent_payload = m_http.call_args.kwargs["body"]
-            self.assertEqual(sent_payload["max_tokens"], 16384)
+            self.assertEqual(sent_payload["max_tokens"], 24576)
+            self.assertEqual(sent_payload["output_config"], {"effort": "medium"})
             self.assertIn("Partial answer cut", text)
             self.assertIn("stop_reason='max_tokens'", text)
             self.assertIn("out=2500", footer)
-        # Empty content + stop_reason=max_tokens also warns
+        # Empty content + stop_reason=max_tokens also warns and omits output_config when effort is None
         empty_trunc = {"content": [], "stop_reason": "max_tokens", "usage": {"input_tokens": 100, "output_tokens": 100}}
-        with mock.patch.object(mcp_server, "_http_json", return_value=empty_trunc):
+        with mock.patch.object(mcp_server, "_http_json", return_value=empty_trunc) as m_http2:
             text2, _ = mcp_server._call_anthropic("gw-anthropic/claude-fable-5-2", [{"role": "user", "content": "hi"}], None, 100, None, 30)
+            self.assertNotIn("output_config", m_http2.call_args.kwargs["body"])
             self.assertIn("stop_reason='max_tokens'", text2)
 
     def test_multimodal_images_across_protocols_and_validation(self) -> None:
