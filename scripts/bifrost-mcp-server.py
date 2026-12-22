@@ -59,7 +59,7 @@ CHAT_PROVIDERS = {
 }
 
 SERVER_NAME = "bifrost-models"
-SERVER_VERSION = "1.4.1"
+SERVER_VERSION = "1.4.2"
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
 
 DEFAULT_SERVER_INSTRUCTIONS = (
@@ -806,6 +806,22 @@ def tool_run_codex_task(args: dict[str, Any]) -> str:
     return "\n\n".join(parts)
 
 
+def _parse_tool_call_names(raw: Any) -> list[str]:
+    if not raw or not isinstance(raw, str):
+        return []
+    s = raw.strip()
+    if not s or s == "[]":
+        return []
+    if s.startswith("["):
+        try:
+            arr = json.loads(s)
+            if isinstance(arr, list):
+                return [str(x).strip() for x in arr if isinstance(x, str) and x.strip()]
+        except Exception:
+            pass
+    return [x.strip() for x in s.split(",") if x.strip()]
+
+
 def tool_bifrost_status(args: dict[str, Any]) -> str:
     days = max(1, min(365, int(args.get("days") or 7)))
     lines: list[str] = []
@@ -855,29 +871,63 @@ def tool_bifrost_status(args: dict[str, Any]) -> str:
         if not rows:
             lines.append("  (no requests in window)")
 
+        model_roles_map: dict[str, list[str]] = {}
+        for rname, spec in roles.items():
+            if isinstance(spec, dict) and spec.get("model"):
+                slug = str(spec["model"]).strip()
+                if slug:
+                    model_roles_map.setdefault(slug, []).append(str(rname))
+        unique_model_to_role = {slug: rns[0] for slug, rns in model_roles_map.items() if len(rns) == 1}
+
         with _ro_sqlite_connect(BIFROST_LOGS_DB) as conn:
+            cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(logs)").fetchall()}
+            has_tools_col = "tool_call_names" in cols
+            t_expr = "tool_call_names" if has_tools_col else "''"
             rrows = conn.execute(
-                "SELECT user_agent, status, stop_reason, latency, prompt_tokens, cached_read_tokens, cost "
-                "FROM logs WHERE user_agent LIKE '%role=%' AND timestamp >= datetime('now', ?)",
+                f"SELECT provider, model, user_agent, status, stop_reason, latency, prompt_tokens, cached_read_tokens, cost, {t_expr} "
+                "FROM logs WHERE model != '' AND timestamp >= datetime('now', ?)",
                 (f"-{days} days",),
             ).fetchall()
+
         by_role: dict[str, list[tuple]] = {}
+        role_split: dict[str, list[int]] = {}
+        tool_counts: dict[str, int] = {}
         for rr in rrows or []:
-            m = _ROLE_UA_RE.search(str(rr[0] or ""))
+            prov, mod, ua = rr[0], rr[1], rr[2]
+            slug = f"{prov}/{mod}"
+            m = _ROLE_UA_RE.search(str(ua or ""))
             if m:
-                by_role.setdefault(m.group(1), []).append(rr)
+                rname = m.group(1)
+                by_role.setdefault(rname, []).append(rr)
+                rc = role_split.setdefault(rname, [0, 0])
+                rc[0] += 1
+            elif slug in unique_model_to_role:
+                rname = unique_model_to_role[slug]
+                by_role.setdefault(rname, []).append(rr)
+                rc = role_split.setdefault(rname, [0, 0])
+                rc[1] += 1
+            if has_tools_col:
+                for nm in _parse_tool_call_names(rr[9]):
+                    tool_counts[nm] = tool_counts.get(nm, 0) + 1
+
         if by_role:
-            lines.extend(["", f"Role Observability (last {days} day(s)):"])
+            lines.extend(["", f"Role Observability (tagged + inferred via roles.json, last {days} day(s)):"])
             for rname, items in sorted(by_role.items(), key=lambda kv: -len(kv[1])):
-                errs = sum(1 for x in items if str(x[1]).lower() != "success")
-                truncs = sum(1 for x in items if str(x[2]).lower() in ("length", "max_tokens"))
-                lats = [float(x[3] or 0) / 1000.0 for x in items if x[3] is not None]
+                errs = sum(1 for x in items if str(x[3]).lower() != "success")
+                truncs = sum(1 for x in items if str(x[4]).lower() in ("length", "max_tokens", "incomplete"))
+                lats = [float(x[5] or 0) / 1000.0 for x in items if x[5] is not None]
                 p50 = f"{statistics.median(lats):.1f}s" if lats else "-"
-                pt = sum(int(x[4] or 0) for x in items)
-                ct = sum(int(x[5] or 0) for x in items)
+                pt = sum(int(x[6] or 0) for x in items)
+                ct = sum(int(x[7] or 0) for x in items)
                 cp = (ct / pt * 100.0) if pt > 0 else 0.0
-                rcost = sum(float(x[6] or 0.0) for x in items)
-                lines.append(f"  - role={rname}: calls={len(items)}, err={errs}, trunc={truncs}, cache={cp:.0f}%, p50={p50}, cost=${rcost:.4f}")
+                rcost = sum(float(x[8] or 0.0) for x in items)
+                tg, inf = role_split.get(rname, [0, 0])
+                lines.append(f"  - role={rname}: calls={len(items)} ({tg} tag/{inf} inf), err={errs}, trunc={truncs}, cache={cp:.0f}%, p50={p50}, cost=${rcost:.4f}")
+
+        if has_tools_col and tool_counts:
+            lines.extend(["", f"Top Tools (via tool_call_names, last {days} day(s)):"])
+            for nm, cnt in sorted(tool_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:15]:
+                lines.append(f"  - {nm}: calls={cnt}")
     except Exception as exc:
         lines.append(f"  ERROR: {exc}")
     return "\n".join(lines)

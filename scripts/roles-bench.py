@@ -264,38 +264,114 @@ def _call_model(model: str, role: str, prompt: str, effort: str | None, timeout_
     return {"text": text, "elapsed_s": elapsed, "in_tok": int(u.get("input_tokens") or 0), "out_tok": int(u.get("output_tokens") or 0), "stop": str(data.get("status") or "")}
 
 
-def format_observability_report(logs_db: Path, days: int = 7) -> str:
+def _parse_tool_call_names(raw: Any) -> list[str]:
+    if not raw or not isinstance(raw, str):
+        return []
+    s = raw.strip()
+    if not s or s == "[]":
+        return []
+    if s.startswith("["):
+        try:
+            arr = json.loads(s)
+            if isinstance(arr, list):
+                return [str(x).strip() for x in arr if isinstance(x, str) and x.strip()]
+        except Exception:
+            pass
+    return [x.strip() for x in s.split(",") if x.strip()]
+
+
+def _load_unique_model_to_role(roles_path: Path | None) -> dict[str, str]:
+    if not roles_path or not roles_path.is_file():
+        return {}
+    try:
+        raw = json.loads(roles_path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    roles = raw.get("roles") if isinstance(raw, dict) else None
+    if not isinstance(roles, dict):
+        return {}
+    by_model: dict[str, list[str]] = {}
+    for rname, spec in roles.items():
+        if isinstance(spec, dict) and spec.get("model"):
+            slug = str(spec["model"]).strip()
+            if slug:
+                by_model.setdefault(slug, []).append(str(rname))
+    # Only infer when a model maps uniquely to a single role (avoid ambiguous attribution)
+    return {slug: names[0] for slug, names in by_model.items() if len(names) == 1}
+
+
+def _short_client(ua: Any) -> str:
+    s = str(ua or "").strip()
+    if not s:
+        return "unknown"
+    return s.split("/", 1)[0].split()[0][:24]
+
+
+def format_observability_report(logs_db: Path, days: int = 7, roles_path: Path | None = None) -> str:
     if not logs_db.is_file():
         return f"logs.db not found: {logs_db}"
     con = sqlite3.connect(f"file:{logs_db}?mode=ro", uri=True, timeout=5.0)
     try:
+        cols = {str(r[1]) for r in con.execute("PRAGMA table_info(logs)").fetchall()}
+        has_tools_col = "tool_call_names" in cols
+        t_expr = "tool_call_names" if has_tools_col else "''"
         rows = con.execute(
-            "SELECT provider, model, status, stop_reason, latency, prompt_tokens, cached_read_tokens, completion_tokens, cost, user_agent "
+            f"SELECT provider, model, status, stop_reason, latency, prompt_tokens, cached_read_tokens, completion_tokens, cost, user_agent, {t_expr} "
             "FROM logs WHERE model != '' AND timestamp >= datetime('now', ?)",
             (f"-{days} days",),
         ).fetchall()
     finally:
         con.close()
 
-    by_role: dict[str, list[tuple]] = {}
+    model_to_role = _load_unique_model_to_role(roles_path)
+    by_role_tagged: dict[str, list[tuple]] = {}
+    by_role_combined: dict[str, list[tuple]] = {}
+    role_counts: dict[str, list[int]] = {}  # role -> [tagged, inferred]
     by_model: dict[str, list[tuple]] = {}
+    tool_calls: dict[str, int] = {}
+    tool_reqs: dict[str, int] = {}
+    tool_clients: dict[str, dict[str, int]] = {}
+
     for row in rows:
-        prov, mod, st, stop, lat, pt, ct, ot, cost, ua = row
+        prov, mod, st, stop, lat, pt, ct, ot, cost, ua, raw_tools = row
         slug = f"{prov}/{mod}"
         by_model.setdefault(slug, []).append(row)
+
         m = _ROLE_UA_RE.search(str(ua or ""))
         if m:
-            by_role.setdefault(m.group(1), []).append(row)
+            rname = m.group(1)
+            by_role_tagged.setdefault(rname, []).append(row)
+            by_role_combined.setdefault(rname, []).append(row)
+            rc = role_counts.setdefault(rname, [0, 0])
+            rc[0] += 1
+        elif slug in model_to_role:
+            rname = model_to_role[slug]
+            by_role_combined.setdefault(rname, []).append(row)
+            rc = role_counts.setdefault(rname, [0, 0])
+            rc[1] += 1
 
-    def _agg_table(title: str, groups: dict[str, list[tuple]]) -> list[str]:
-        out = [f"### {title} (last {days}d)", "| Target | Calls | Err | Trunc | Cache% | p50 | p95 (N>=20) | Cost ($) |", "|---|---:|---:|---:|---:|---:|---:|---:|"]
+        names = _parse_tool_call_names(raw_tools)
+        if names:
+            cli = _short_client(ua)
+            for nm in names:
+                tool_calls[nm] = tool_calls.get(nm, 0) + 1
+                cli_map = tool_clients.setdefault(nm, {})
+                cli_map[cli] = cli_map.get(cli, 0) + 1
+            for nm in set(names):
+                tool_reqs[nm] = tool_reqs.get(nm, 0) + 1
+
+    def _agg_table(title: str, groups: dict[str, list[tuple]], split_counts: dict[str, list[int]] | None = None) -> list[str]:
+        if split_counts is not None:
+            out = [f"### {title} (last {days}d)", "| Target | Calls (tag/inf) | Err | Trunc | Cache% | p50 | p95 (N>=20) | Cost ($) |", "|---|---:|---:|---:|---:|---:|---:|---:|"]
+        else:
+            out = [f"### {title} (last {days}d)", "| Target | Calls | Err | Trunc | Cache% | p50 | p95 (N>=20) | Cost ($) |", "|---|---:|---:|---:|---:|---:|---:|---:|"]
         if not groups:
             out.append("| *(no attributed calls yet)* | 0 | 0 | 0 | - | - | - | 0.0000 |")
             return out
         for key, items in sorted(groups.items(), key=lambda kv: -len(kv[1]))[:20]:
             n = len(items)
             errs = sum(1 for r in items if str(r[2]).lower() != "success")
-            truncs = sum(1 for r in items if str(r[3]).lower() in ("length", "max_tokens"))
+            truncs = sum(1 for r in items if str(r[3]).lower() in ("length", "max_tokens", "incomplete"))
             lats = sorted(float(r[4] or 0) / 1000.0 for r in items if r[4] is not None)
             p50 = f"{statistics.median(lats):.1f}s" if lats else "-"
             p95 = f"{lats[int(0.95 * (len(lats) - 1))]:.1f}s" if len(lats) >= 20 else "n/a"
@@ -303,10 +379,27 @@ def format_observability_report(logs_db: Path, days: int = 7) -> str:
             ct = sum(int(r[6] or 0) for r in items)
             cache_pct = f"{(ct / pt * 100.0):.0f}%" if pt > 0 else "-"
             cost = sum(float(r[8] or 0.0) for r in items)
-            out.append(f"| `{key}` | {n} | {errs} | {truncs} | {cache_pct} | {p50} | {p95} | {cost:.4f} |")
+            if split_counts is not None:
+                tg, inf = split_counts.get(key, [0, 0])
+                calls_col = f"{n} ({tg}/{inf})"
+            else:
+                calls_col = str(n)
+            out.append(f"| `{key}` | {calls_col} | {errs} | {truncs} | {cache_pct} | {p50} | {p95} | {cost:.4f} |")
         return out
 
-    lines = _agg_table("By Role (via User-Agent role=)", by_role) + [""] + _agg_table("By Model", by_model)
+    lines = _agg_table("By Role (via User-Agent role=)", by_role_tagged)
+    if model_to_role:
+        lines += [""] + _agg_table("By Role (combined: tagged + inferred via roles.json)", by_role_combined, split_counts=role_counts)
+    lines += [""] + _agg_table("By Model", by_model)
+
+    if has_tools_col:
+        lines += ["", f"### Top Tools (via logs.db tool_call_names) (last {days}d)", "| Tool | Calls | Reqs | Top Clients |", "|---|---:|---:|---|"]
+        if not tool_calls:
+            lines.append("| *(no tool calls recorded in window)* | 0 | 0 | - |")
+        else:
+            for nm, cnt in sorted(tool_calls.items(), key=lambda kv: (-kv[1], kv[0]))[:20]:
+                top_c = ", ".join(f"{c}:{v}" for c, v in sorted(tool_clients[nm].items(), key=lambda kv: (-kv[1], kv[0]))[:3])
+                lines.append(f"| `{nm}` | {cnt} | {tool_reqs.get(nm, 0)} | {top_c} |")
     return "\n".join(lines)
 
 
@@ -332,7 +425,8 @@ def main() -> int:
     args = ap.parse_args()
 
     if args.report:
-        print(format_observability_report(Path(os.path.expanduser(args.logs_db)), days=max(1, args.days)))
+        rp = Path(os.path.expanduser(args.roles)) if args.roles else None
+        print(format_observability_report(Path(os.path.expanduser(args.logs_db)), days=max(1, args.days), roles_path=rp))
         return 0
 
     targets: list[tuple[str, str, str | None]] = []

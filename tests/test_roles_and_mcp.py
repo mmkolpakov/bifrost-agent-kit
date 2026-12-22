@@ -392,6 +392,71 @@ class TestRolesBenchAndObservability(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(os.stat(blog.parent).st_mode), 0o700)
             self.assertEqual(stat.S_IMODE(os.stat(blog).st_mode), 0o600)
 
+    def test_inferred_roles_and_tools_observability_in_bench_and_status(self) -> None:
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = root / "logs.db"
+            rp = root / "roles.json"
+            rp.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "roles": {
+                            "worker": {"model": "gw/fast-worker", "family": "fam-w"},
+                            "critic": {"model": "gw/logic-critic", "family": "fam-c"},
+                            "dup_a": {"model": "gw/shared-model", "family": "fam-s"},
+                            "dup_b": {"model": "gw/shared-model", "family": "fam-s"},
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            con = sqlite3.connect(db)
+            con.execute(
+                "CREATE TABLE logs (provider TEXT, model TEXT, status TEXT, stop_reason TEXT, latency REAL, "
+                "prompt_tokens INT, cached_read_tokens INT, completion_tokens INT, cost REAL, user_agent TEXT, "
+                "tool_call_names TEXT, timestamp TEXT)"
+            )
+            con.executemany(
+                "INSERT INTO logs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))",
+                [
+                    ("gw", "fast-worker", "success", "stop", 1200.0, 1000, 900, 100, 0.001, "codex_exec/0.178.0", '["exec_command", "apply_patch"]'),
+                    ("gw", "fast-worker", "success", "incomplete", 2000.0, 1000, 800, 200, 0.002, "codex_exec/0.178.0", "exec_command, codegraph_explore"),
+                    ("gw", "logic-critic", "success", "stop", 3000.0, 500, 0, 150, 0.003, "bifrost-mcp/1.4.2 role=critic", ""),
+                    # Shared model mapped to 2 roles must NOT be ambiguously inferred
+                    ("gw", "shared-model", "success", "stop", 1500.0, 500, 0, 50, 0.001, "codex_exec/0.178.0", "[]"),
+                ],
+            )
+            con.commit()
+            con.close()
+
+            rep = roles_bench.format_observability_report(db, days=7, roles_path=rp)
+            self.assertIn("### By Role (combined: tagged + inferred via roles.json)", rep)
+            self.assertIn("| `worker` | 2 (0/2) | 0 | 1 |", rep)
+            self.assertIn("| `critic` | 1 (1/0) | 0 | 0 |", rep)
+            self.assertNotIn("`dup_a`", rep)
+            self.assertNotIn("`dup_b`", rep)
+            self.assertIn("### Top Tools (via logs.db tool_call_names)", rep)
+            self.assertIn("| `exec_command` | 2 | 2 | codex_exec:2 |", rep)
+            self.assertIn("| `codegraph_explore` | 1 | 1 | codex_exec:1 |", rep)
+
+            # Verify MCP tool_bifrost_status parity (inferred roles + top tools)
+            with (
+                mock.patch.object(mcp_server, "_http_json", return_value={"data": [{"id": "gw/fast-worker"}]}),
+                mock.patch.object(mcp_server, "BIFROST_ROLES_PATH", str(rp)),
+                mock.patch.object(mcp_server, "BIFROST_LOGS_DB", str(db)),
+                mock.patch.object(mcp_server, "BIFROST_CONFIG_DB", str(root / "missing.db")),
+            ):
+                status = mcp_server.tool_bifrost_status({"days": 7})
+            self.assertIn("role=worker: calls=2 (0 tag/2 inf), err=0, trunc=1", status)
+            self.assertIn("role=critic: calls=1 (1 tag/0 inf)", status)
+            self.assertNotIn("role=dup_a", status)
+            self.assertIn("Top Tools (via tool_call_names, last 7 day(s)):", status)
+            self.assertIn("- exec_command: calls=2", status)
+            self.assertIn("- codegraph_explore: calls=1", status)
+
 
 if __name__ == "__main__":
     unittest.main()
