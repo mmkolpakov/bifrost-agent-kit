@@ -1,0 +1,149 @@
+{
+  "$schema": "https://www.getbifrost.ai/schema",
+  "setup_token": "env.BIFROST_SETUP_TOKEN",
+  "client": {
+    "enforce_auth_on_inference": false,
+    "allow_direct_keys": false,
+    "enable_logging": true,
+    "log_retention_days": 14,
+    "disable_content_logging": true
+  },
+  "config_store": {
+    "enabled": true,
+    "type": "sqlite",
+    "config": {
+      "path": "./config.db"
+    }
+  },
+  "logs_store": {
+    "enabled": true,
+    "type": "sqlite",
+    "config": {
+      "path": "./logs.db"
+    }
+  },
+  "governance": {
+    "auth_config": {
+      "is_enabled": true,
+      "admin_username": "admin",
+      "admin_password": "env.BIFROST_ADMIN_PASSWORD"
+    },
+    "budgets": [
+      {
+        "id": "budget-openai-daily",
+        "max_limit": 25.0,
+        "reset_duration": "1d"
+      },
+      {
+        "id": "budget-anthropic-daily",
+        "max_limit": 25.0,
+        "reset_duration": "1d"
+      }
+    ],
+    "providers": [
+      {
+        "name": "openai-primary",
+        "budget_id": "budget-openai-daily"
+      },
+      {
+        "name": "anthropic-primary",
+        "budget_id": "budget-anthropic-daily"
+      }
+    ],
+    "routing_rules": [],
+    "pricing_overrides": []
+  },
+  "providers": {
+    "openai-primary": {
+      "keys": [
+        {
+          "name": "openai-primary-key",
+          "value": "env.OPENAI_PRIMARY_API_KEY",
+          "models": ["*"],
+          "weight": 1
+        }
+      ],
+      "network_config": {
+        "base_url": "https://api.openai.com",
+        "default_request_timeout_in_seconds": 300,
+        "max_retries": 1,
+        "retry_backoff_initial": 500,
+        "retry_backoff_max": 4000
+      },
+      "custom_provider_config": {
+        "base_provider_type": "openai",
+        "allowed_requests": {
+          "list_models": true,
+          "chat_completion": true,
+          "chat_completion_stream": true,
+          "responses": true,
+          "responses_stream": true
+        }
+      }
+    },
+    "anthropic-primary": {
+      "keys": [
+        {
+          "name": "anthropic-primary-key",
+          "value": "env.ANTHROPIC_PRIMARY_API_KEY",
+          "models": ["*"],
+          "weight": 1
+        }
+      ],
+      "network_config": {
+        "base_url": "https://api.anthropic.com",
+        "default_request_timeout_in_seconds": 300,
+        "max_retries": 1,
+        "retry_backoff_initial": 500,
+        "retry_backoff_max": 4000
+      },
+      "prompt_cache": {
+        "cache_control_injection_points": [
+          {
+            "location": "message",
+            "role": "system"
+          },
+          {
+            "location": "message",
+            "index": -1
+          }
+        ]
+      },
+      "custom_provider_config": {
+        "base_provider_type": "anthropic",
+        "allowed_requests": {
+          "list_models": true,
+          "chat_completion": true,
+          "chat_completion_stream": true,
+          "responses": true,
+          "responses_stream": true
+        }
+      }
+    },
+    "local": {
+      "keys": [
+        {
+          "name": "local-key",
+          "value": "local-dummy-key",
+          "models": ["*"],
+          "weight": 1
+        }
+      ],
+      "network_config": {
+        "base_url": "http://127.0.0.1:8080",
+        "default_request_timeout_in_seconds": 600,
+        "max_retries": 0
+      },
+      "custom_provider_config": {
+        "base_provider_type": "openai",
+        "allowed_requests": {
+          "list_models": true,
+          "chat_completion": true,
+          "chat_completion_stream": true,
+          "responses": false,
+          "responses_stream": false
+        }
+      }
+    }
+  }
+}

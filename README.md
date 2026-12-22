@@ -1,0 +1,119 @@
+# bifrost-agent-kit
+
+Configuration templates, client wrappers, a local MCP bridge, and SSOT policy sync for running coding agents (Codex CLI/Desktop, Claude Code, Antigravity) through a single local [MaximHQ Bifrost](https://github.com/maximhq/bifrost) gateway on Linux.
+
+For session backup, cross-machine restore, and cross-agent handoff, see the companion repository [agent-session-kit](https://github.com/mmkolpakov/agent-session-kit).
+
+## What this does (and does not do)
+
+Does:
+- Runs Bifrost as a `systemd --user` service bound to `127.0.0.1:8088` with SQLite config/logs, daily provider budgets, Web UI auth, and loopback `NO_PROXY` wrappers.
+- Separates upstream protocols cleanly (OpenAI Responses, OpenAI Chat Completions with `responses: false` translation, Anthropic Messages with `cache_control` breakpoint injection, and local OpenAI-compatible servers).
+- Exposes all Bifrost-routed models to any MCP client via a zero-dependency Python `stdio` server (`bifrost-mcp-server`).
+- Probes live model availability, streaming+tools support, and reasoning effort levels on demand (`bifrost-probe-models`) instead of relying on static model lists.
+- Keeps a single short provider policy file synced across Antigravity, Codex, Claude Code, and MCP (`sync-ai-policy`).
+
+Does not:
+- Track a permanent catalogue of models, prices, or provider uptime. Model names, capabilities, and endpoints change over time; discover them dynamically.
+- Perform blind mid-thread cross-provider failover on OpenAI Responses (`encrypted_content` and `previous_response_id` are upstream-account scoped).
+- Store or manage API keys in Git.
+
+## Architecture
+
+```text
+Codex CLI/Desktop ──(Responses + NO_PROXY)──┐
+Claude Code       ──(Anthropic /messages)───┤──► Bifrost (127.0.0.1:8088, systemd)
+Antigravity       ──(stdio MCP bridge)──────┘         ├── openai-primary    (/v1/responses)
+                                                      ├── anthropic-primary (/v1/messages + prompt_cache)
+~/.config/bifrost/ai-providers-policy.md (SSOT)       ├── *-chat            (/v1/chat/completions)
+  └─ sync-ai-policy ──► Antigravity rule              └── local             (127.0.0.1:8080, 600s, 0 retries)
+                    ──► ~/.codex/AGENTS.md
+                    ──► ~/.claude/CLAUDE.md
+                    ──► bifrost-mcp-server instructions
+```
+
+## Repository layout
+
+```text
+bifrost/
+  config.template.json      # Generic Bifrost config (env.* placeholders, budgets, auth)
+  run-bifrost.sh            # Sources ~/.config/bifrost/providers.d/*.env and enforces NO_PROXY
+presets/                    # Vendor-neutral protocol templates (openai, chat, anthropic-cached, local)
+examples/
+  providers/                # Vendor-neutral multi-protocol gateway + CEL routing example
+  policy/                   # Starter SSOT policy template
+clients/
+  codex/                    # config.toml snippet + NO_PROXY wrappers
+  antigravity/              # mcp_config.json snippet
+  claude-code/              # settings.json snippet
+scripts/
+  bifrost-mcp-server.py     # Stdio MCP server (list_models, ask_model, compare_models, run_codex_task, bifrost_status)
+  probe-models.py           # Live probe for Responses/Anthropic, stream+tools, and reasoning.effort
+  sync-ai-policy.py         # Atomic SSOT sync + --check drift/secret check
+  doctor.py                 # Permissions, service, HTTP, governance, and 7-day cache check
+systemd/                    # User service template
+install.sh                  # Zero-sudo installer to ~/.local/bin and ~/.config/bifrost
+```
+
+## Requirements
+
+- Linux with `systemd --user`
+- Python 3.10+ (standard library only; no `pip` dependencies)
+- Node.js / npm with `@maximhq/bifrost` installed (`npm i -g @maximhq/bifrost`)
+
+## Quick start
+
+```bash
+git clone https://github.com/mmkolpakov/bifrost-agent-kit.git
+cd bifrost-agent-kit
+./install.sh
+```
+
+1. Put provider keys in `~/.config/bifrost/providers.d/<name>.env` (`chmod 600`), e.g.:
+   ```bash
+   export OPENAI_PRIMARY_API_KEY="replace-me"
+   export ANTHROPIC_PRIMARY_API_KEY="replace-me"
+   ```
+2. Edit `~/.config/bifrost/config.json` using templates from `presets/` (or `examples/providers/`).
+3. Start the gateway and verify:
+   ```bash
+   systemctl --user enable --now bifrost.service
+   bifrost-doctor
+   ```
+4. Probe live capabilities on any configured provider prefix:
+   ```bash
+   bifrost-probe-models --provider openai-primary --efforts low,medium,high,xhigh,max
+   ```
+5. Sync the SSOT policy across installed agents:
+   ```bash
+   $EDITOR ~/.config/bifrost/ai-providers-policy.md
+   sync-ai-policy
+   sync-ai-policy --check
+   ```
+
+## Client wiring
+
+- **Codex CLI / Desktop:** merge `clients/codex/config.snippet.toml` into `~/.codex/config.toml`. Optionally install `clients/codex/wrappers/{codex,chatgpt}` into `~/.local/bin` if your environment sets `HTTP_PROXY`.
+- **Antigravity:** merge `clients/antigravity/mcp_config.example.json` into `~/.gemini/config/mcp_config.json` (replace `$HOME` with your absolute home path).
+- **Claude Code:** merge `clients/claude-code/settings.example.json` into `~/.claude/settings.json`.
+
+## Companion tool: session backup and portability
+
+Session pack/restore, redacted Git archives, and cross-agent handoff live in a separate gateway-independent repository: [agent-session-kit](https://github.com/mmkolpakov/agent-session-kit).
+
+## Troubleshooting
+
+| Symptom | Likely cause | Fix |
+|---|---|---|
+| `Direct IP access is not allowed` on `127.0.0.1:8088` | Ambient `HTTP_PROXY` intercepts loopback | Export `NO_PROXY=127.0.0.1,localhost,::1` and `no_proxy=$NO_PROXY` |
+| `0%` Anthropic prompt cache in Bifrost logs | Client omits `cache_control` markers | Use `presets/anthropic-cached.json` (`system` + `-1` injection points) |
+| `504 request timed out` at 120s on reasoning models | Provider `default_request_timeout_in_seconds` too low | Set `default_request_timeout_in_seconds: 300`, keep `max_retries: 1` |
+| `400` on `reasoning.effort: "ultra"` | Upstream Responses API max effort is `max` | Probe supported efforts with `bifrost-probe-models --efforts ...` |
+| `400 model_protocol_unsupported` on Claude | Claude model sent to an OpenAI provider prefix | Route via an Anthropic provider prefix + optional CEL redirect rule |
+| Empty answer from Anthropic thinking model via MCP | `max_tokens` too small for thinking + text | Leave `max_tokens` unset (defaults to `8192`) or pass a larger value |
+
+## Disclaimer and License
+
+This project is not affiliated with OpenAI, Anthropic, Google, MaximHQ, or any third-party API gateway. Provider names, model names, prices, and availability change over time. Use this tooling only with accounts, keys, and endpoints you are authorized to use under their respective terms of service.
+
+Licensed under the [Apache License 2.0](LICENSE). Retain the [NOTICE](NOTICE) attribution when redistributing or building derivative works.

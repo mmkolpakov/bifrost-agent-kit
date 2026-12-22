@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+for host in 127.0.0.1 localhost ::1; do
+  case ",${NO_PROXY:-}," in
+    *,"$host",*) ;;
+    *) export NO_PROXY="${NO_PROXY:+${NO_PROXY},}${host}" ;;
+  esac
+done
+export no_proxy="$NO_PROXY"
+
+REAL_APP="${CHATGPT_BIN:-/usr/bin/chatgpt}"
+if [[ ! -x "$REAL_APP" ]]; then
+  echo "chatgpt wrapper: desktop app binary not found at $REAL_APP" >&2
+  exit 127
+fi
+
+exec "$REAL_APP" "$@"

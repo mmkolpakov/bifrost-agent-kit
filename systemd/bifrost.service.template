@@ -1,0 +1,13 @@
+[Unit]
+Description=Bifrost Local AI Gateway
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=__HOME__/.config/bifrost/run-bifrost.sh
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

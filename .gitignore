@@ -1,0 +1,11 @@
+.env
+*.env
+*.local.*
+*.secret*
+*.db
+*.db-wal
+*.db-shm
+.backup.lock
+__pycache__/
+*.pyc
+.DS_Store

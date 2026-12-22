@@ -1,0 +1,29 @@
+{
+  "provider_id": "local",
+  "notes": "Works with local OpenAI-compatible servers such as llama-swap, llama.cpp, Ollama, or vLLM.",
+  "config": {
+    "keys": [
+      {
+        "name": "local-key",
+        "value": "local-dummy-key",
+        "models": ["*"],
+        "weight": 1
+      }
+    ],
+    "network_config": {
+      "base_url": "http://127.0.0.1:8080",
+      "default_request_timeout_in_seconds": 600,
+      "max_retries": 0
+    },
+    "custom_provider_config": {
+      "base_provider_type": "openai",
+      "allowed_requests": {
+        "list_models": true,
+        "chat_completion": true,
+        "chat_completion_stream": true,
+        "responses": false,
+        "responses_stream": false
+      }
+    }
+  }
+}

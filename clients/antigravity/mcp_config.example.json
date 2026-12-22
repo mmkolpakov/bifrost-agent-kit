@@ -1,0 +1,18 @@
+{
+  "mcpServers": {
+    "bifrost-models": {
+      "command": "$HOME/.local/bin/bifrost-mcp-server",
+      "args": [],
+      "env": {
+        "BIFROST_BASE_URL": "http://127.0.0.1:8088",
+        "NO_PROXY": "127.0.0.1,localhost,::1",
+        "no_proxy": "127.0.0.1,localhost,::1"
+      },
+      "timeoutSeconds": 300,
+      "tools": {
+        "list_models": { "eager": true },
+        "ask_model": { "eager": true }
+      }
+    }
+  }
+}

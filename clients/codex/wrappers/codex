@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+for host in 127.0.0.1 localhost ::1; do
+  case ",${NO_PROXY:-}," in
+    *,"$host",*) ;;
+    *) export NO_PROXY="${NO_PROXY:+${NO_PROXY},}${host}" ;;
+  esac
+done
+export no_proxy="$NO_PROXY"
+
+SELF_REAL="$(readlink -f "$0")"
+REAL_CODEX=""
+IFS=':' read -r -a PATH_DIRS <<< "${PATH:-}"
+for d in "${PATH_DIRS[@]}"; do
+  cand="$d/codex"
+  if [[ -x "$cand" && "$(readlink -f "$cand")" != "$SELF_REAL" ]]; then
+    REAL_CODEX="$cand"
+    break
+  fi
+done
+
+if [[ -z "$REAL_CODEX" ]]; then
+  echo "codex wrapper: real 'codex' binary not found in PATH" >&2
+  exit 127
+fi
+
+exec "$REAL_CODEX" "$@"

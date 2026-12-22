@@ -1,0 +1,648 @@
+#!/usr/bin/env python3
+"""Provider-agnostic local stdio MCP bridge for MaximHQ Bifrost."""
+
+from __future__ import annotations
+
+import concurrent.futures
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from typing import Any
+
+BIFROST_BASE_URL = os.environ.get("BIFROST_BASE_URL", "http://127.0.0.1:8088").rstrip("/")
+BIFROST_DIR = os.path.join(
+    os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"),
+    "bifrost",
+)
+BIFROST_CATALOG_PATH = os.path.expanduser(
+    os.environ.get("BIFROST_CATALOG_PATH", "~/.codex/bifrost-catalog.json")
+)
+BIFROST_CONFIG_DB = os.path.expanduser(
+    os.environ.get("BIFROST_CONFIG_DB", os.path.join(BIFROST_DIR, "config.db"))
+)
+BIFROST_LOGS_DB = os.path.expanduser(
+    os.environ.get("BIFROST_LOGS_DB", os.path.join(BIFROST_DIR, "logs.db"))
+)
+BIFROST_POLICY_PATH = os.path.expanduser(
+    os.environ.get("BIFROST_POLICY_PATH", os.path.join(BIFROST_DIR, "ai-providers-policy.md"))
+)
+CODEX_BIN = os.path.expanduser(os.environ.get("CODEX_BIN", "~/.local/bin/codex"))
+
+ANTHROPIC_PROVIDERS = {
+    x.strip().lower()
+    for x in os.environ.get("BIFROST_ANTHROPIC_PROVIDERS", "").split(",")
+    if x.strip()
+}
+CHAT_PROVIDERS = {
+    x.strip().lower()
+    for x in os.environ.get("BIFROST_CHAT_PROVIDERS", "").split(",")
+    if x.strip()
+}
+
+SERVER_NAME = "bifrost-models"
+SERVER_VERSION = "1.2.0"
+DEFAULT_PROTOCOL_VERSION = "2025-03-26"
+
+DEFAULT_SERVER_INSTRUCTIONS = (
+    f"Local stdio MCP bridge to MaximHQ Bifrost ({BIFROST_BASE_URL}). "
+    "Use list_models to discover available <provider>/<model> slugs dynamically, "
+    "ask_model for a single call, compare_models for parallel second opinions, "
+    "run_codex_task to delegate coding tasks to local Codex CLI, and "
+    "bifrost_status to inspect gateway health, budgets, and recent usage."
+)
+
+_DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+TOOLS: list[dict[str, Any]] = [
+    {
+        "name": "list_models",
+        "description": "List models available through local Bifrost (reads local catalog cache if present, or queries GET /openai/v1/models live).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "provider": {"type": "string", "description": "Optional provider prefix filter."},
+                "query": {"type": "string", "description": "Optional case-insensitive substring filter."},
+                "live": {"type": "boolean", "description": "Query GET /openai/v1/models live.", "default": False},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "ask_model",
+        "description": "Send a single-turn or multi-turn prompt to any model routed through local Bifrost (auto-selects OpenAI Responses, Chat Completions, or Anthropic Messages by provider prefix).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "model": {"type": "string", "description": "Model slug including provider prefix, e.g. '<provider>/<model>'."},
+                "prompt": {"type": "string", "description": "Single user prompt (used if messages is omitted)."},
+                "messages": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "role": {"type": "string", "enum": ["system", "user", "assistant"]},
+                            "content": {"type": "string"},
+                        },
+                        "required": ["role", "content"],
+                        "additionalProperties": False,
+                    },
+                },
+                "system": {"type": "string"},
+                "reasoning_effort": {"type": "string", "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max"]},
+                "max_tokens": {"type": "integer"},
+                "temperature": {"type": "number"},
+                "timeout_s": {"type": "integer", "default": 180},
+            },
+            "required": ["model"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "compare_models",
+        "description": "Query 2 to 4 Bifrost models in parallel on the same prompt and return responses side by side.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "models": {"type": "array", "items": {"type": "string"}, "minItems": 2, "maxItems": 4},
+                "prompt": {"type": "string"},
+                "system": {"type": "string"},
+                "reasoning_effort": {"type": "string", "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max"]},
+                "max_tokens": {"type": "integer"},
+                "timeout_s": {"type": "integer", "default": 180},
+            },
+            "required": ["models", "prompt"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "run_codex_task",
+        "description": "Delegate a coding or review task to local Codex CLI (`codex exec`) routed through Bifrost with loopback NO_PROXY.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "prompt": {"type": "string"},
+                "model": {"type": "string", "description": "Model slug (<provider>/<model>)."},
+                "workdir": {"type": "string"},
+                "sandbox": {"type": "string", "enum": ["read-only", "workspace-write"], "default": "read-only"},
+                "reasoning_effort": {"type": "string", "enum": ["low", "medium", "high", "xhigh", "max"]},
+                "timeout_s": {"type": "integer", "default": 240},
+            },
+            "required": ["prompt", "model"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "bifrost_status",
+        "description": "Inspect local Bifrost gateway health, budget utilization, and multi-day token/cache stats from SQLite in read-only mode.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "days": {"type": "integer", "default": 7},
+            },
+            "additionalProperties": False,
+        },
+    },
+]
+
+
+def _get_server_instructions() -> str:
+    if os.path.isfile(BIFROST_POLICY_PATH):
+        try:
+            txt = open(BIFROST_POLICY_PATH, encoding="utf-8").read().strip()
+            if txt:
+                return f"{DEFAULT_SERVER_INSTRUCTIONS}\n\n{txt}"
+        except OSError:
+            pass
+    return DEFAULT_SERVER_INSTRUCTIONS
+
+
+def _log(msg: str) -> None:
+    print(f"[{SERVER_NAME}] {msg}", file=sys.stderr, flush=True)
+
+
+def _send(payload: dict[str, Any]) -> None:
+    sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+
+def _http_json(
+    method: str,
+    url: str,
+    body: dict[str, Any] | None = None,
+    headers: dict[str, str] | None = None,
+    timeout_s: int = 180,
+) -> dict[str, Any]:
+    req_headers = {"Accept": "application/json"}
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode("utf-8")
+        req_headers["Content-Type"] = "application/json"
+    if headers:
+        req_headers.update(headers)
+    req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
+    try:
+        with _DIRECT_OPENER.open(req, timeout=timeout_s) as resp:
+            return json.loads(resp.read().decode("utf-8", errors="replace"))
+    except urllib.error.HTTPError as exc:
+        err_body = ""
+        try:
+            err_body = exc.read().decode("utf-8", errors="replace")[:2000]
+        except Exception:
+            pass
+        raise RuntimeError(f"HTTP {exc.code} from {url}: {err_body or exc.reason}") from None
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"Connection error calling {url}: {exc.reason}") from None
+
+
+def _ro_sqlite_connect(path: str) -> sqlite3.Connection:
+    if not os.path.isfile(path):
+        raise FileNotFoundError(f"SQLite DB not found: {path}")
+    return sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5.0)
+
+
+def _format_ctx(ctx: Any) -> str:
+    try:
+        n = int(ctx)
+    except (TypeError, ValueError):
+        return "-"
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.2g}M"
+    if n >= 1_000:
+        return f"{n // 1_000}K"
+    return str(n)
+
+
+def _extract_efforts(entry: dict[str, Any]) -> str:
+    levels = entry.get("supported_reasoning_levels")
+    if not isinstance(levels, list) or not levels:
+        return "-"
+    names = [str(x["effort"]) for x in levels if isinstance(x, dict) and x.get("effort")]
+    return ",".join(names) if names else "-"
+
+
+def tool_list_models(args: dict[str, Any]) -> str:
+    provider_filter = (args.get("provider") or "").strip().lower()
+    query_filter = (args.get("query") or "").strip().lower()
+    live = bool(args.get("live", False)) or not os.path.isfile(BIFROST_CATALOG_PATH)
+
+    entries: list[dict[str, str]] = []
+    if live:
+        url = f"{BIFROST_BASE_URL}/openai/v1/models"
+        data = _http_json("GET", url, timeout_s=20)
+        source = f"live ({url})"
+        for m in data.get("data") or data.get("models") or []:
+            slug = str(m.get("id") or m.get("slug") or "").strip()
+            if slug:
+                entries.append({
+                    "slug": slug,
+                    "display_name": str(m.get("name") or m.get("display_name") or ""),
+                    "ctx": _format_ctx(m.get("context_length") or m.get("context_window")),
+                    "efforts": "-",
+                })
+    else:
+        data = json.load(open(BIFROST_CATALOG_PATH, encoding="utf-8"))
+        source = f"catalog ({BIFROST_CATALOG_PATH})"
+        for m in data.get("models") or []:
+            slug = str(m.get("slug") or m.get("id") or "").strip()
+            if slug:
+                entries.append({
+                    "slug": slug,
+                    "display_name": str(m.get("display_name") or ""),
+                    "ctx": _format_ctx(m.get("context_window") or m.get("max_context_window")),
+                    "efforts": _extract_efforts(m),
+                })
+
+    filtered = []
+    for e in entries:
+        sl = e["slug"].lower()
+        nl = e["display_name"].lower()
+        if provider_filter and not (sl.startswith(provider_filter.rstrip("/") + "/") or sl == provider_filter):
+            continue
+        if query_filter and query_filter not in sl and query_filter not in nl:
+            continue
+        filtered.append(e)
+
+    filtered.sort(key=lambda x: x["slug"])
+    if not filtered:
+        return f"No models matched (source={source}, provider={provider_filter!r}, query={query_filter!r})."
+
+    lines = [f"Models from {source} ({len(filtered)} matched):"]
+    for e in filtered:
+        meta = [f"ctx={e['ctx']}"]
+        if e["efforts"] != "-":
+            meta.append(f"reasoning={e['efforts']}")
+        label = f" — {e['display_name']}" if e["display_name"] else ""
+        lines.append(f"- `{e['slug']}`{label} ({', '.join(meta)})")
+    return "\n".join(lines)
+
+
+def _normalize_messages(prompt: str | None, messages: list[dict[str, Any]] | None) -> list[dict[str, str]]:
+    out: list[dict[str, str]] = []
+    if messages:
+        for m in messages:
+            if isinstance(m, dict) and m.get("role"):
+                out.append({"role": str(m["role"]).strip(), "content": str(m.get("content") or "")})
+    elif prompt:
+        out.append({"role": "user", "content": str(prompt)})
+    return out
+
+
+def _extract_text_blocks(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for blk in content:
+            if isinstance(blk, str):
+                parts.append(blk)
+            elif isinstance(blk, dict) and blk.get("type") in (None, "text", "output_text") and isinstance(blk.get("text"), str):
+                parts.append(blk["text"])
+        return "".join(parts)
+    return ""
+
+
+def _provider_protocol(model: str) -> str:
+    prov = model.split("/", 1)[0].lower() if "/" in model else ""
+    if prov in ANTHROPIC_PROVIDERS or prov == "anthropic" or prov.endswith("-anthropic") or prov.startswith("anthropic-"):
+        return "anthropic"
+    if prov in CHAT_PROVIDERS or prov.endswith("-chat"):
+        return "chat"
+    return "responses"
+
+
+def _call_anthropic(
+    model: str,
+    msgs: list[dict[str, str]],
+    system: str | None,
+    max_tokens: int | None,
+    temperature: float | None,
+    timeout_s: int,
+) -> tuple[str, str]:
+    sys_parts = [system] if system else []
+    anth_msgs = []
+    for m in msgs:
+        if m["role"] == "system":
+            sys_parts.append(m["content"])
+        else:
+            anth_msgs.append({"role": m["role"], "content": m["content"]})
+    if not anth_msgs:
+        raise ValueError("Anthropic Messages requires at least one non-system message.")
+
+    payload: dict[str, Any] = {
+        "model": model,
+        "max_tokens": int(max_tokens) if max_tokens is not None else 8192,
+        "messages": anth_msgs,
+    }
+    if sys_parts:
+        payload["system"] = "\n\n".join(sys_parts)
+    if temperature is not None:
+        payload["temperature"] = float(temperature)
+
+    url = f"{BIFROST_BASE_URL}/anthropic/v1/messages"
+    t0 = time.monotonic()
+    resp = _http_json("POST", url, body=payload, headers={"anthropic-version": "2023-06-01"}, timeout_s=timeout_s)
+    ms = int((time.monotonic() - t0) * 1000)
+
+    text = _extract_text_blocks(resp.get("content"))
+    if not text and isinstance(resp.get("content"), list):
+        thinking_parts = [
+            b.get("thinking", "")
+            for b in resp["content"]
+            if isinstance(b, dict) and b.get("type") == "thinking" and isinstance(b.get("thinking"), str)
+        ]
+        if thinking_parts:
+            stop = resp.get("stop_reason") or "unknown"
+            text = f"(only thinking tokens before stop_reason={stop!r}; raise max_tokens)\n\n" + "".join(thinking_parts)[:1500]
+
+    u = resp.get("usage") or {}
+    tok = f"in={u.get('input_tokens', 0)}"
+    if u.get("cache_read_input_tokens") or u.get("cache_creation_input_tokens"):
+        tok += f" cache_r={u.get('cache_read_input_tokens', 0)} cache_w={u.get('cache_creation_input_tokens', 0)}"
+    tok += f" out={u.get('output_tokens', 0)}"
+    return text, f"[{model} | {ms}ms | {tok}]"
+
+
+def _call_chat(
+    model: str,
+    msgs: list[dict[str, str]],
+    system: str | None,
+    reasoning_effort: str | None,
+    max_tokens: int | None,
+    temperature: float | None,
+    timeout_s: int,
+) -> tuple[str, str]:
+    chat_msgs = ([{"role": "system", "content": system}] if system else []) + msgs
+    payload: dict[str, Any] = {"model": model, "messages": chat_msgs}
+    if max_tokens is not None:
+        payload["max_tokens"] = int(max_tokens)
+    if temperature is not None:
+        payload["temperature"] = float(temperature)
+    if reasoning_effort:
+        payload["reasoning_effort"] = reasoning_effort
+
+    url = f"{BIFROST_BASE_URL}/openai/v1/chat/completions"
+    t0 = time.monotonic()
+    resp = _http_json("POST", url, body=payload, timeout_s=timeout_s)
+    ms = int((time.monotonic() - t0) * 1000)
+    choices = resp.get("choices") or []
+    text = _extract_text_blocks((choices[0].get("message") or {}).get("content")) if choices else ""
+    u = resp.get("usage") or {}
+    cached = (u.get("prompt_tokens_details") or {}).get("cached_tokens", 0)
+    return text, f"[{model} | {ms}ms | in={u.get('prompt_tokens', 0)}/cached={cached}/out={u.get('completion_tokens', 0)}]"
+
+
+def _call_responses(
+    model: str,
+    prompt: str | None,
+    msgs: list[dict[str, str]],
+    system: str | None,
+    reasoning_effort: str | None,
+    max_tokens: int | None,
+    temperature: float | None,
+    timeout_s: int,
+) -> tuple[str, str]:
+    sys_parts = [system] if system else []
+    non_sys = []
+    for m in msgs:
+        if m["role"] == "system":
+            sys_parts.append(m["content"])
+        else:
+            non_sys.append(m)
+
+    if len(non_sys) == 1 and non_sys[0]["role"] == "user" and not (prompt is None and len(msgs) > 1):
+        input_val: Any = non_sys[0]["content"]
+    else:
+        input_val = non_sys if non_sys else (prompt or "")
+
+    payload: dict[str, Any] = {"model": model, "input": input_val}
+    if sys_parts:
+        payload["instructions"] = "\n\n".join(sys_parts)
+    if max_tokens is not None:
+        payload["max_output_tokens"] = max(16, int(max_tokens))
+    if temperature is not None:
+        payload["temperature"] = float(temperature)
+    if reasoning_effort:
+        payload["reasoning"] = {"effort": reasoning_effort}
+
+    url = f"{BIFROST_BASE_URL}/openai/v1/responses"
+    t0 = time.monotonic()
+    resp = _http_json("POST", url, body=payload, timeout_s=timeout_s)
+    ms = int((time.monotonic() - t0) * 1000)
+
+    if isinstance(resp.get("output_text"), str) and resp["output_text"]:
+        text = resp["output_text"]
+    else:
+        parts = []
+        for item in resp.get("output") or []:
+            if isinstance(item, dict) and item.get("type") == "message":
+                chunk = _extract_text_blocks(item.get("content"))
+                if chunk:
+                    parts.append(chunk)
+        text = "\n".join(parts)
+
+    u = resp.get("usage") or {}
+    cached = (u.get("input_tokens_details") or {}).get("cached_tokens", 0)
+    return text, f"[{model} | {ms}ms | in={u.get('input_tokens', 0)}/cached={cached}/out={u.get('output_tokens', 0)}]"
+
+
+def tool_ask_model(args: dict[str, Any]) -> str:
+    model = str(args.get("model") or "").strip()
+    if not model:
+        raise ValueError("Missing required parameter: model")
+    msgs = _normalize_messages(args.get("prompt"), args.get("messages"))
+    if not msgs:
+        raise ValueError("Provide either 'prompt' or a non-empty 'messages' array.")
+    proto = _provider_protocol(model)
+    timeout_s = int(args.get("timeout_s") or 180)
+
+    if proto == "anthropic":
+        text, footer = _call_anthropic(model, msgs, args.get("system"), args.get("max_tokens"), args.get("temperature"), timeout_s)
+    elif proto == "chat":
+        text, footer = _call_chat(model, msgs, args.get("system"), args.get("reasoning_effort"), args.get("max_tokens"), args.get("temperature"), timeout_s)
+    else:
+        text, footer = _call_responses(model, args.get("prompt"), msgs, args.get("system"), args.get("reasoning_effort"), args.get("max_tokens"), args.get("temperature"), timeout_s)
+    return f"{text.strip() if text else '(empty response)'}\n\n{footer}"
+
+
+def tool_compare_models(args: dict[str, Any]) -> str:
+    models = args.get("models")
+    if not isinstance(models, list) or not (2 <= len(models) <= 4):
+        raise ValueError("'models' must be a list of 2 to 4 model slugs.")
+    prompt = str(args.get("prompt") or "")
+    if not prompt:
+        raise ValueError("Missing required parameter: prompt")
+    shared = {
+        "prompt": prompt,
+        "system": args.get("system"),
+        "reasoning_effort": args.get("reasoning_effort"),
+        "max_tokens": args.get("max_tokens"),
+        "timeout_s": int(args.get("timeout_s") or 180),
+    }
+
+    def _run_one(slug: str) -> str:
+        try:
+            return tool_ask_model({**shared, "model": str(slug).strip()})
+        except Exception as exc:
+            return f"ERROR: {exc}"
+
+    results: dict[int, str] = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(models))) as pool:
+        fmap = {pool.submit(_run_one, m): i for i, m in enumerate(models)}
+        for fut in concurrent.futures.as_completed(fmap):
+            results[fmap[fut]] = fut.result()
+    return "\n\n---\n\n".join(f"## {m}\n\n{results[i]}" for i, m in enumerate(models))
+
+
+def tool_run_codex_task(args: dict[str, Any]) -> str:
+    prompt = str(args.get("prompt") or "")
+    model = str(args.get("model") or "").strip()
+    if not prompt or not model:
+        raise ValueError("Both 'prompt' and 'model' are required.")
+    workdir = os.path.expanduser(str(args.get("workdir") or os.getcwd()))
+    sandbox = str(args.get("sandbox") or "read-only")
+    if sandbox not in ("read-only", "workspace-write"):
+        raise ValueError("sandbox must be 'read-only' or 'workspace-write'")
+    timeout_s = int(args.get("timeout_s") or 240)
+    if not os.path.isfile(CODEX_BIN) or not os.access(CODEX_BIN, os.X_OK):
+        raise FileNotFoundError(f"Codex executable not found: {CODEX_BIN}")
+
+    cmd = [CODEX_BIN, "exec", "-m", model, "-s", sandbox, "-C", workdir, "--skip-git-repo-check"]
+    if args.get("reasoning_effort"):
+        cmd.extend(["-c", f'model_reasoning_effort="{args["reasoning_effort"]}"'])
+    cmd.append(prompt)
+
+    env = os.environ.copy()
+    for k in ("NO_PROXY", "no_proxy"):
+        items = [x.strip() for x in env.get(k, "").split(",") if x.strip()]
+        for h in ("127.0.0.1", "localhost", "::1"):
+            if h not in items:
+                items.append(h)
+        env[k] = ",".join(items)
+
+    t0 = time.monotonic()
+    try:
+        proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=timeout_s, stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired as exc:
+        return f"Codex timed out after {timeout_s}s.\nstderr: {(exc.stderr or '')[:2000]}"
+    ms = int((time.monotonic() - t0) * 1000)
+    parts = [f"exit_code={proc.returncode} | model={model} | sandbox={sandbox} | {ms}ms"]
+    if proc.stdout.strip():
+        parts.append(proc.stdout.strip())
+    if proc.stderr.strip() and (proc.returncode != 0 or not proc.stdout.strip()):
+        parts.append(f"[stderr]\n{proc.stderr.strip()[:4000]}")
+    return "\n\n".join(parts)
+
+
+def tool_bifrost_status(args: dict[str, Any]) -> str:
+    days = max(1, min(365, int(args.get("days") or 7)))
+    lines: list[str] = []
+    try:
+        url = f"{BIFROST_BASE_URL}/openai/v1/models"
+        data = _http_json("GET", url, timeout_s=15)
+        lines.append(f"Gateway: OK ({url} -> HTTP 200, {len(data.get('data') or [])} models)")
+    except Exception as exc:
+        lines.append(f"Gateway: ERROR ({exc})")
+
+    lines.extend(["", "Budgets:"])
+    try:
+        with _ro_sqlite_connect(BIFROST_CONFIG_DB) as conn:
+            rows = conn.execute("SELECT id, current_usage, max_limit, reset_duration, last_reset FROM governance_budgets ORDER BY id").fetchall()
+        for bid, u, lim, dur, lr in rows or []:
+            u, lim = float(u or 0), float(lim or 0)
+            pct = (u / lim * 100.0) if lim > 0 else 0.0
+            lines.append(f"  - {bid}: ${u:.4f} / ${lim:.2f} ({pct:.1f}%) | reset={dur} | last={lr or '-'}")
+        if not rows:
+            lines.append("  (none configured)")
+    except Exception as exc:
+        lines.append(f"  ERROR: {exc}")
+
+    lines.extend(["", f"Usage (last {days} day(s)):"])
+    try:
+        with _ro_sqlite_connect(BIFROST_LOGS_DB) as conn:
+            rows = conn.execute(
+                "SELECT provider, model, COUNT(*), COALESCE(SUM(prompt_tokens), 0), "
+                "COALESCE(SUM(cached_read_tokens), 0), COALESCE(SUM(completion_tokens), 0), COALESCE(SUM(cost), 0.0) "
+                "FROM logs WHERE model != '' AND timestamp >= datetime('now', ?) "
+                "GROUP BY provider, model ORDER BY COUNT(*) DESC LIMIT 20",
+                (f"-{days} days",),
+            ).fetchall()
+        for prov, mod, cnt, ptok, ctok, otok, cost in rows or []:
+            cp = (ctok / ptok * 100.0) if ptok > 0 else 0.0
+            lines.append(f"  - {prov}/{mod}: calls={cnt}, in={ptok:,}, cached={ctok:,} ({cp:.1f}%), out={otok:,}, cost=${float(cost):.4f}")
+        if not rows:
+            lines.append("  (no requests in window)")
+    except Exception as exc:
+        lines.append(f"  ERROR: {exc}")
+    return "\n".join(lines)
+
+
+TOOL_HANDLERS = {
+    "list_models": tool_list_models,
+    "ask_model": tool_ask_model,
+    "compare_models": tool_compare_models,
+    "run_codex_task": tool_run_codex_task,
+    "bifrost_status": tool_bifrost_status,
+}
+
+
+def _handle(msg: dict[str, Any]) -> None:
+    msg_id = msg.get("id")
+    if msg_id is None:
+        return
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    try:
+        if method == "initialize":
+            _send({
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "result": {
+                    "protocolVersion": params.get("protocolVersion") or DEFAULT_PROTOCOL_VERSION,
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
+                    "instructions": _get_server_instructions(),
+                },
+            })
+        elif method == "ping":
+            _send({"jsonrpc": "2.0", "id": msg_id, "result": {}})
+        elif method == "tools/list":
+            _send({"jsonrpc": "2.0", "id": msg_id, "result": {"tools": TOOLS}})
+        elif method == "tools/call":
+            handler = TOOL_HANDLERS.get(params.get("name"))
+            if not handler:
+                _send({"jsonrpc": "2.0", "id": msg_id, "result": {"content": [{"type": "text", "text": f"Unknown tool: {params.get('name')}"}], "isError": True}})
+                return
+            try:
+                text = handler(params.get("arguments") or {})
+                _send({"jsonrpc": "2.0", "id": msg_id, "result": {"content": [{"type": "text", "text": text}]}})
+            except Exception as exc:
+                _send({"jsonrpc": "2.0", "id": msg_id, "result": {"content": [{"type": "text", "text": f"Error: {exc}"}], "isError": True}})
+        else:
+            _send({"jsonrpc": "2.0", "id": msg_id, "error": {"code": -32601, "message": f"Method not found: {method}"}})
+    except Exception as exc:
+        _log(f"Unhandled error for {method!r}: {exc}")
+        _send({"jsonrpc": "2.0", "id": msg_id, "error": {"code": -32603, "message": str(exc)}})
+
+
+def main() -> int:
+    for line in sys.stdin:
+        raw = line.strip()
+        if not raw:
+            continue
+        try:
+            msg = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            _send({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": f"Parse error: {exc}"}})
+            continue
+        if isinstance(msg, dict):
+            _handle(msg)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

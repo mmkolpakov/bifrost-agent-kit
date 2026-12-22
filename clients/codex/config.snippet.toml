@@ -1,0 +1,13 @@
+model = "openai-primary/replace-with-model-id"
+model_reasoning_effort = "medium"
+model_provider = "bifrost"
+web_search = "disabled"
+
+[features]
+image_generation = false
+
+[model_providers.bifrost]
+name = "Bifrost"
+base_url = "http://127.0.0.1:8088/openai/v1"
+wire_api = "responses"
+supports_websockets = false
