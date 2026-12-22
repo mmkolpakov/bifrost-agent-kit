@@ -3,8 +3,8 @@
 This preset connects both **Codex CLI** (`codex`) and **Codex Desktop App** (`chatgpt`) to your local Bifrost gateway (`http://127.0.0.1:8088/openai/v1`) with:
 
 - Dynamic multi-provider model discovery (`bifrost-sync-codex-catalog`)
-- Configurable reasoning effort pickers (`low` / `medium` / `high` / `xhigh` / `max`)
-- Adaptive TTL health filtering (`~/.cache/bifrost/health.json`) — zero permanent model bans or hardcoded billing flags
+- Configurable `reasoning.effort` controls (`low` / `medium` / `high` / `xhigh` / `max`)
+- Cooldown-based model health (`~/.cache/bifrost/health.json`): degraded models auto-recover, no static blocklists
 - Loopback `NO_PROXY` wrappers (`wrappers/codex`, `wrappers/chatgpt`) so corporate/host HTTP proxies never intercept `127.0.0.1:8088`
 
 ## Setup
@@ -47,14 +47,15 @@ Each catalog entry emits both `context_window`, `max_context_window` (`>= contex
   ```
   Each Linux user then runs `ai-skills-sync --profiles ...` or `--enable <skill>` without `sudo` (default profile `none` = zero forced skills). Optionally append `presets/skills/AGENTS-skills-guardrail.md` below the `sync-ai-policy` block in `~/.codex/AGENTS.md`. Note: third-party skill repositories, `npx -y`, and `uv` packages are external upstream dependencies not audited or endorsed by this repository.
 - **Code navigation (optional, zero LSP RAM overhead):** install [`colbymchenry/codegraph`](https://github.com/colbymchenry/codegraph) (`codegraph serve --mcp`), add `.codegraph/` to global `~/.config/git/ignore`, and run `codegraph init` inside large repositories.
-- **Abstract role profiles & observability (Layer 3, optional):** edit `~/.config/bifrost/roles.json` (seeded from `examples/roles/roles.example.json`) and run `bifrost-sync-roles` to populate `[profiles.<role>]` in `~/.codex/config.toml` (`codex exec -p worker`, `-p critic`, `-p auditor`). Inspect per-role latency, errors, truncations, and spend from `logs.db` with `bifrost-roles-bench --report`, or run the static 5-task sanity check before swapping models (`bifrost-roles-bench --dry-run` / `bifrost-roles-bench --models ...`). Keep `family(worker) != family(critic)`.
+- **Abstract role profiles & observability (Layer 3, optional):** edit `~/.config/bifrost/roles.json` (seeded from `examples/roles/roles.example.json`) and run `bifrost-sync-roles` to populate `[profiles.<role>]` in `~/.codex/config.toml` (`codex exec -p worker`, `-p critic`, `-p auditor`). Inspect per-role latency, errors, truncations, and spend from `logs.db` with `bifrost-roles-bench --report`, or run the static 5-task smoke eval before swapping models (`bifrost-roles-bench --dry-run` / `bifrost-roles-bench --models ...`). Keep distinct families across `worker`, `critic`, and `prover`.
+- **Web & local Markdown research (optional client recipes):** see [../../examples/recipes/web-search.md](../../examples/recipes/web-search.md) for client-side MCP snippets (`qmd`, `Tavily`, `Exa`, `SearXNG`) and a filesystem-backed anti-tunnel research workflow.
 
-## Adaptive Health Layer (No Permanent Bans)
+## Cooldown-Based Model Health
 
 Provider outages (`503`), rate limits (`429`), temporary billing/quota issues (`402`/`403`), and tool incompatibilities (`400`) change over time. Rather than maintaining static blocklists in Git:
 
-- **Static Git config** defines only providers, protocols, and env var names.
-- **Ephemeral local state** (`~/.cache/bifrost/health.json`) stores per-model probe/log health with bounded exponential backoff (`5m -> 15m -> 60m -> 2h` for transient errors; `30m -> 2h -> 6h -> 12h` for 4xx/billing errors).
+- **Committed config** holds only providers, protocols, and env var names.
+- **Local cooldown cache** (`~/.cache/bifrost/health.json`) stores per-model probe and log outcomes with bounded exponential backoff (`5m -> 15m -> 60m -> 2h` for transient errors; `30m -> 2h -> 6h -> 12h` for 4xx/billing errors).
 - Once a cooldown expires—or a live probe succeeds—the model automatically becomes eligible again.
 
 ```bash

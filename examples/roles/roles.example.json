@@ -36,7 +36,7 @@
       "model": "anthropic-primary/replace-with-frontier-editor",
       "family": "family-f",
       "reasoning_effort": "high",
-      "purpose": "Hostile anti-bloat Red-Team, deep refactoring, and prose/API taste"
+      "purpose": "Red-team review, deep refactors, and prose/API judgment"
     },
     "prover": {
       "model": "openai-math/replace-with-async-math-prover",

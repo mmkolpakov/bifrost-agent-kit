@@ -23,9 +23,9 @@ Does not:
 ```text
 Codex CLI/Desktop ──(Responses + NO_PROXY)──┐
 Claude Code       ──(Anthropic /messages)───┤──► Bifrost (127.0.0.1:8088, systemd)
-Antigravity       ──(stdio MCP bridge)──────┘         ├── openai-primary    (/v1/responses)
-                                                      ├── anthropic-primary (/v1/messages + prompt_cache)
-~/.config/bifrost/ai-providers-policy.md (SSOT)       ├── *-chat            (/v1/chat/completions)
+Antigravity       ──(stdio MCP bridge)──────┘         ├── openai-primary    (/openai/v1/responses)
+                                                      ├── anthropic-primary (/anthropic/v1/messages + prompt_cache)
+~/.config/bifrost/ai-providers-policy.md (SSOT)       ├── *-chat            (/openai/v1/chat/completions)
   └─ sync-ai-policy ──► Antigravity rule              └── local             (127.0.0.1:8080, 600s, 0 retries)
                     ──► ~/.codex/AGENTS.md
                     ──► ~/.claude/CLAUDE.md
@@ -42,18 +42,19 @@ presets/                    # Vendor-neutral protocol templates + multi-user Age
 examples/
   providers/                # Generic multi-protocol template + 3 gateway examples (see disclaimer)
   policy/                   # Starter SSOT policy template
-  roles/                    # Layer 3 abstract role-to-model mapping (scout/worker/critic/auditor/architect/editor)
+  roles/                    # Layer 3 abstract role-to-model mapping (scout/worker/critic/auditor/architect/editor/prover)
+  recipes/                  # Optional client-side MCP recipes (web/local search, anti-tunnel research workflow)
 clients/
   codex/                    # Codex CLI/Desktop preset: config snippet, NO_PROXY wrappers, README
   antigravity/              # mcp_config.json snippet
   claude-code/              # settings.json snippet
 scripts/
-  bifrost-mcp-server.py     # Stdio MCP server (list_models, ask_model, compare_models, run_codex_task, bifrost_status; supports role=)
-  bifrost_health.py         # Ephemeral TTL health store (~/.cache/bifrost/health.json) + logs.db passive ingest
-  probe-models.py           # Live probe for Responses/Anthropic, stream+tools, reasoning.effort (+ --save-health)
-  sync-codex-catalog.py     # Provider-agnostic Codex catalog sync (TTL health, --notify, --restart-app, context scaling)
-  sync-roles.py             # Syncs ~/.config/bifrost/roles.json -> Codex [profiles.<role>] with family-diversity check
-  roles-bench.py            # Zero-exec static 5-task smoke benchmark + read-only logs.db role observability report
+  bifrost-mcp-server.py     # Stdio MCP server (registered as `bifrost-models`; list_models, ask_model, compare_models, run_codex_task, bifrost_status; supports role=)
+  bifrost_health.py         # Local cooldown cache (~/.cache/bifrost/health.json) + logs.db passive ingest (CLI: `bifrost-health`, e.g. `bifrost-health clear <prefix>`)
+  probe-models.py           # Live probe for Responses/Anthropic, stream+tools, reasoning.effort (+ --save-health; CLI: `bifrost-probe-models`)
+  sync-codex-catalog.py     # Provider-agnostic Codex catalog sync (cooldown health, --notify, --restart-app, context scaling; CLI: `bifrost-sync-codex-catalog`)
+  sync-roles.py             # Syncs ~/.config/bifrost/roles.json -> Codex [profiles.<role>] with family-diversity check (CLI: `bifrost-sync-roles`)
+  roles-bench.py            # Zero-exec static 5-task smoke eval + read-only logs.db role observability report (CLI: `bifrost-roles-bench`)
   ai-skills-sync.py         # Multi-user declarative Agent Skills sync (Codex & Claude Code, shared store + opt-in profiles)
   sync-ai-policy.py         # Atomic SSOT sync + --check drift/secret check
   doctor.py                 # Permissions, service, HTTP, governance, and 7-day cache check
@@ -100,7 +101,7 @@ cd bifrost-agent-kit
 
 ## Client wiring
 
-- **Codex CLI / Desktop:** see [clients/codex/README.md](clients/codex/README.md) — merge `clients/codex/config.snippet.toml` into `~/.codex/config.toml`, run `bifrost-sync-codex-catalog` (uses ephemeral TTL health in `~/.cache/bifrost/health.json` with zero static bans), and install `clients/codex/wrappers/{codex,chatgpt}` into `~/.local/bin` if your environment sets `HTTP_PROXY`.
+- **Codex CLI / Desktop:** see [clients/codex/README.md](clients/codex/README.md) — merge `clients/codex/config.snippet.toml` into `~/.codex/config.toml`, run `bifrost-sync-codex-catalog` (uses the local cooldown cache `~/.cache/bifrost/health.json` so degraded models auto-recover without static blocklists), and install `clients/codex/wrappers/{codex,chatgpt}` into `~/.local/bin` if your environment sets `HTTP_PROXY`.
 - **Antigravity:** merge `clients/antigravity/mcp_config.example.json` into `~/.gemini/config/mcp_config.json` (replace `$HOME` with your absolute home path).
 - **Claude Code:** merge `clients/claude-code/settings.example.json` into `~/.claude/settings.json`.
 
@@ -122,9 +123,9 @@ Session pack/restore, redacted Git archives, and cross-agent handoff live in a s
 ## Layer Separation
 
 To avoid mixing plumbing, methodologies, and model churn:
-1. **Layer 1 — Gateway & Tools:** Bifrost config, MCP bridge, TTL health (`~/.config/bifrost/config.json`, `bifrost-sync-codex-catalog`).
-2. **Layer 2 — Agent Skills:** Model-agnostic methodologies (`ai-skills-sync` + `skills.lock`); skills never reference vendor model IDs.
-3. **Layer 3 — Abstract Role Bindings (optional):** `~/.config/bifrost/roles.json` maps abstract roles (`scout`, `worker`, `critic`, `auditor`, `architect`, `editor`) to current models. Run `bifrost-sync-roles` to generate native Codex `[profiles.<role>]` blocks (`codex exec -p worker`) and resolve `role=` in `bifrost-mcp-server`.
+1. **Layer 1 — Gateway & Tools:** Bifrost config, MCP bridge (`bifrost-models` / `bifrost-mcp-server`), cooldown health cache (`~/.config/bifrost/config.json`, `bifrost-sync-codex-catalog`).
+2. **Layer 2 — Agent Skills:** Vendor-neutral skills (`SKILL.md`, `skills.lock` via `ai-skills-sync`); skills never reference vendor model IDs.
+3. **Layer 3 — Abstract Role Bindings (optional):** `~/.config/bifrost/roles.json` maps abstract roles (`scout`, `worker`, `critic`, `auditor`, `architect`, `editor`, `prover`) to current models (keeping distinct families across `worker`, `critic`, and `prover`). Run `bifrost-sync-roles` to generate native Codex `[profiles.<role>]` blocks (`codex exec -p worker`) and resolve `role=` in `bifrost-mcp-server`.
 
 ## Disclaimer and License
 
