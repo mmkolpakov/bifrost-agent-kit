@@ -30,6 +30,17 @@ DEFAULT_TARGETS = [
     Path(os.path.expanduser("~/.codex/skills")),
     Path(os.path.expanduser("~/.claude/skills")),
 ]
+OPTIONAL_TARGET_PARENTS = [
+    (Path(os.path.expanduser("~/.gemini/config")), Path(os.path.expanduser("~/.gemini/config/skills"))),
+]
+
+
+def resolve_default_targets() -> list[Path]:
+    targets = list(DEFAULT_TARGETS)
+    for parent, tdir in OPTIONAL_TARGET_PARENTS:
+        if parent.is_dir() and tdir not in targets:
+            targets.append(tdir)
+    return targets
 
 
 def resolve_paths(lock_arg: str | None, store_arg: str | None) -> tuple[Path, Path]:
@@ -376,7 +387,7 @@ def main() -> int:
     targets = (
         [Path(os.path.expanduser(t.strip())) for t in args.targets.split(",") if t.strip()]
         if args.targets
-        else DEFAULT_TARGETS
+        else resolve_default_targets()
     )
     managed_roots = [store.resolve(), (LOCAL_ROOT / "skills").resolve(), (SHARED_ROOT / "packs").resolve()]
     counts = sync_targets(sel, targets, managed_roots)
