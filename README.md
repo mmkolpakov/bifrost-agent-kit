@@ -43,14 +43,17 @@ examples/
   providers/                # Generic multi-protocol template + 3 gateway examples (see disclaimer)
   policy/                   # Starter SSOT policy template
 clients/
-  codex/                    # config.toml snippet + NO_PROXY wrappers
+  codex/                    # Codex CLI/Desktop preset: config snippet, NO_PROXY wrappers, README
   antigravity/              # mcp_config.json snippet
   claude-code/              # settings.json snippet
 scripts/
   bifrost-mcp-server.py     # Stdio MCP server (list_models, ask_model, compare_models, run_codex_task, bifrost_status)
-  probe-models.py           # Live probe for Responses/Anthropic, stream+tools, and reasoning.effort
+  bifrost_health.py         # Ephemeral TTL health store (~/.cache/bifrost/health.json) + logs.db passive ingest
+  probe-models.py           # Live probe for Responses/Anthropic, stream+tools, reasoning.effort (+ --save-health)
+  sync-codex-catalog.py     # Provider-agnostic Codex CLI/Desktop catalog generator with adaptive TTL health
   sync-ai-policy.py         # Atomic SSOT sync + --check drift/secret check
   doctor.py                 # Permissions, service, HTTP, governance, and 7-day cache check
+tests/                      # Synthetic unittest suite for adaptive health TTL and catalog generation
 systemd/                    # User service template
 install.sh                  # Zero-sudo installer to ~/.local/bin and ~/.config/bifrost
 ```
@@ -93,7 +96,7 @@ cd bifrost-agent-kit
 
 ## Client wiring
 
-- **Codex CLI / Desktop:** merge `clients/codex/config.snippet.toml` into `~/.codex/config.toml`. Optionally install `clients/codex/wrappers/{codex,chatgpt}` into `~/.local/bin` if your environment sets `HTTP_PROXY`.
+- **Codex CLI / Desktop:** see [clients/codex/README.md](clients/codex/README.md) — merge `clients/codex/config.snippet.toml` into `~/.codex/config.toml`, run `bifrost-sync-codex-catalog` (uses ephemeral TTL health in `~/.cache/bifrost/health.json` with zero static bans), and install `clients/codex/wrappers/{codex,chatgpt}` into `~/.local/bin` if your environment sets `HTTP_PROXY`.
 - **Antigravity:** merge `clients/antigravity/mcp_config.example.json` into `~/.gemini/config/mcp_config.json` (replace `$HOME` with your absolute home path).
 - **Claude Code:** merge `clients/claude-code/settings.example.json` into `~/.claude/settings.json`.
 

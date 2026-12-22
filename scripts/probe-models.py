@@ -5,11 +5,18 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 import urllib.error
 import urllib.request
 from typing import Any
+
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+from bifrost_health import DEFAULT_HEALTH_PATH, load_health, record_result, save_health  # noqa: E402
 
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
@@ -84,6 +91,8 @@ def main() -> int:
     parser.add_argument("--efforts", default="", help="Comma-separated reasoning.effort values to probe (e.g. 'low,medium,high,max').")
     parser.add_argument("--delay", type=float, default=0.5, help="Pause in seconds between requests to avoid RPM limits.")
     parser.add_argument("--limit", type=int, default=40, help="Max models to probe (default 40).")
+    parser.add_argument("--save-health", action="store_true", help="Record probe results into ephemeral ~/.cache/bifrost/health.json.")
+    parser.add_argument("--health", default=DEFAULT_HEALTH_PATH, help="Path to ephemeral health.json.")
     args = parser.parse_args()
 
     ok, st, _, raw = _req(args.base_url, "/openai/v1/models", timeout=20)
@@ -112,6 +121,7 @@ def main() -> int:
     efforts = [e.strip() for e in args.efforts.split(",") if e.strip()]
     print(f"Probing {len(models)} model(s) on {args.base_url} (delay={args.delay}s)...\n")
 
+    health_store = load_health(args.health) if args.save_health else None
     passed = 0
     for slug in models:
         prov = slug.split("/", 1)[0] if "/" in slug else ""
@@ -134,6 +144,8 @@ def main() -> int:
         extra = []
         if ok_r:
             passed += 1
+        if health_store is not None:
+            record_result(health_store, slug, ok=ok_r, http_status=st_r, message=msg_r, source="active")
         extra.append(f"resp+tools+stream={'OK(' + str(ms_r) + 'ms)' if ok_r else f'FAIL({st_r}:{msg_r[:45]})'}")
 
         if is_anth:
@@ -169,6 +181,9 @@ def main() -> int:
 
         print(f"  {slug:44s} | " + " | ".join(extra))
 
+    if health_store is not None:
+        save_health(health_store, args.health)
+        print(f"\nSaved ephemeral health state to {args.health}.")
     print(f"\nSummary: {passed}/{len(models)} passed Responses + stream + tools.")
     return 0
 

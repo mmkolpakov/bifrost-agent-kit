@@ -10,9 +10,12 @@ mkdir -p "$BIN_DIR" "$BIFROST_DIR/providers.d" "$SYSTEMD_DIR"
 chmod 700 "$BIFROST_DIR" "$BIFROST_DIR/providers.d"
 
 # 1. Install CLI scripts to ~/.local/bin
+install -m 755 "$REPO_DIR/scripts/bifrost_health.py" "$BIN_DIR/bifrost_health.py"
+ln -sf "$BIN_DIR/bifrost_health.py" "$BIN_DIR/bifrost-health"
 install -m 755 "$REPO_DIR/scripts/bifrost-mcp-server.py" "$BIN_DIR/bifrost-mcp-server"
 install -m 755 "$REPO_DIR/scripts/sync-ai-policy.py" "$BIN_DIR/sync-ai-policy"
 install -m 755 "$REPO_DIR/scripts/probe-models.py" "$BIN_DIR/bifrost-probe-models"
+install -m 755 "$REPO_DIR/scripts/sync-codex-catalog.py" "$BIN_DIR/bifrost-sync-codex-catalog"
 install -m 755 "$REPO_DIR/scripts/doctor.py" "$BIN_DIR/bifrost-doctor"
 install -m 700 "$REPO_DIR/bifrost/run-bifrost.sh" "$BIFROST_DIR/run-bifrost.sh"
 

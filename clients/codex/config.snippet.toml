@@ -1,6 +1,8 @@
 model = "openai-primary/replace-with-model-id"
 model_reasoning_effort = "medium"
 model_provider = "bifrost"
+# Replace $HOME with your absolute home path after running `bifrost-sync-codex-catalog`
+model_catalog_json = "$HOME/.codex/bifrost-catalog.json"
 web_search = "disabled"
 
 [features]
