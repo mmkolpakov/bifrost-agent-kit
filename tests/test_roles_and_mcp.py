@@ -199,6 +199,66 @@ class TestMcpRolesAndAnthropicTruncation(unittest.TestCase):
             self.assertNotIn("output_config", m_http2.call_args.kwargs["body"])
             self.assertIn("stop_reason='max_tokens'", text2)
 
+    def test_concurrent_tools_call_dispatch_and_serialized_stdout(self) -> None:
+        import io
+        import threading
+        import time
+
+        # _parse_max_workers handles Unicode digits, non-integers, and bounds safely
+        self.assertEqual(mcp_server._parse_max_workers("²"), 8)
+        self.assertEqual(mcp_server._parse_max_workers("abc"), 8)
+        self.assertEqual(mcp_server._parse_max_workers("1"), 2)
+        self.assertEqual(mcp_server._parse_max_workers("999"), 32)
+        self.assertEqual(mcp_server._parse_max_workers("6"), 6)
+
+        # Barrier(2) deterministically proves both tools/call run concurrently (serial loop would deadlock)
+        barrier = threading.Barrier(2, timeout=2.0)
+
+        def concurrent_tool(args: dict) -> str:
+            if args.get("boom"):
+                raise RuntimeError("simulated tool failure")
+            barrier.wait()
+            return f"done:{args.get('tag')}"
+
+        class ChunkedStdout:
+            """Writes in two halves with a thread yield to expose missing stdout locking."""
+            def __init__(self) -> None:
+                self.parts: list[str] = []
+
+            def write(self, s: str) -> int:
+                mid = len(s) // 2
+                self.parts.append(s[:mid])
+                time.sleep(0.005)
+                self.parts.append(s[mid:])
+                return len(s)
+
+            def flush(self) -> None:
+                pass
+
+            def getvalue(self) -> str:
+                return "".join(self.parts)
+
+        req_lines = "\n".join([
+            json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "ask_model", "arguments": {"tag": "a"}}}),
+            json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "ask_model", "arguments": {"tag": "b"}}}),
+            json.dumps({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "ask_model", "arguments": {"boom": True}}}),
+            json.dumps({"jsonrpc": "2.0", "id": 4, "method": "ping"}),
+        ]) + "\n"
+        out_buf = ChunkedStdout()
+        with mock.patch.dict(mcp_server.TOOL_HANDLERS, {"ask_model": concurrent_tool}), \
+             mock.patch.object(mcp_server.sys, "stdin", io.StringIO(req_lines)), \
+             mock.patch.object(mcp_server.sys, "stdout", out_buf):
+            rc = mcp_server.main()
+        self.assertEqual(rc, 0)
+        parsed = [json.loads(line) for line in out_buf.getvalue().splitlines() if line.strip()]
+        by_id = {msg["id"]: msg for msg in parsed}
+        self.assertEqual(set(by_id.keys()), {1, 2, 3, 4})
+        self.assertEqual(by_id[1]["result"]["content"][0]["text"], "done:a")
+        self.assertEqual(by_id[2]["result"]["content"][0]["text"], "done:b")
+        self.assertTrue(by_id[3]["result"].get("isError"))
+        self.assertIn("simulated tool failure", by_id[3]["result"]["content"][0]["text"])
+        self.assertEqual(by_id[4]["result"], {})
+
     def test_multimodal_images_across_protocols_and_validation(self) -> None:
         png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
         with tempfile.TemporaryDirectory() as tmp:

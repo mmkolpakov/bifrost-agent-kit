@@ -12,6 +12,7 @@ import sqlite3
 import statistics
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -42,6 +43,17 @@ BIFROST_ROLES_PATH = os.path.expanduser(
 DEFAULT_ANTHROPIC_MAX_TOKENS = 24576
 DEFAULT_ANTHROPIC_HIGH_MAX_TOKENS = 40960
 DEFAULT_TIMEOUT_S = 300
+
+
+def _parse_max_workers(raw: str | None, default: int = 8) -> int:
+    try:
+        val = int((raw or "").strip())
+    except ValueError:
+        return default
+    return max(2, min(val, 32))
+
+
+MAX_CONCURRENT_REQUESTS = _parse_max_workers(os.environ.get("BIFROST_MCP_MAX_WORKERS"))
 MAX_IMAGES_PER_CALL = 8
 MAX_IMAGE_BYTES = 10 * 1024 * 1024
 MAX_TOTAL_IMAGE_BYTES = 25 * 1024 * 1024
@@ -59,7 +71,7 @@ CHAT_PROVIDERS = {
 }
 
 SERVER_NAME = "bifrost-models"
-SERVER_VERSION = "1.4.3"
+SERVER_VERSION = "1.4.4"
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
 
 DEFAULT_SERVER_INSTRUCTIONS = (
@@ -89,7 +101,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "ask_model",
-        "description": "Send a single-turn or multi-turn prompt to any model routed through local Bifrost (specify either an explicit 'model' slug or an abstract 'role' from ~/.config/bifrost/roles.json).",
+        "description": "Send a single-turn or multi-turn prompt to any model routed through local Bifrost (specify either an explicit 'model' slug or an abstract 'role' from ~/.config/bifrost/roles.json). Parallel ask_model calls execute concurrently; for parallel multi-model/council opinions on the same prompt, compare_models is also available.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -190,13 +202,20 @@ def _get_server_instructions() -> str:
     return DEFAULT_SERVER_INSTRUCTIONS
 
 
+_SEND_LOCK = threading.Lock()
+_LOG_LOCK = threading.Lock()
+
+
 def _log(msg: str) -> None:
-    print(f"[{SERVER_NAME}] {msg}", file=sys.stderr, flush=True)
+    with _LOG_LOCK:
+        print(f"[{SERVER_NAME}] {msg}", file=sys.stderr, flush=True)
 
 
 def _send(payload: dict[str, Any]) -> None:
-    sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
-    sys.stdout.flush()
+    line = json.dumps(payload, ensure_ascii=False) + "\n"
+    with _SEND_LOCK:
+        sys.stdout.write(line)
+        sys.stdout.flush()
 
 
 def _http_json(
@@ -1004,18 +1023,32 @@ def _handle(msg: dict[str, Any]) -> None:
         _send({"jsonrpc": "2.0", "id": msg_id, "error": {"code": -32603, "message": str(exc)}})
 
 
+def _log_future_error(fut: concurrent.futures.Future[None]) -> None:
+    if fut.cancelled():
+        return
+    exc = fut.exception()
+    if exc is not None:
+        _log(f"Unhandled worker exception: {exc!r}")
+
+
 def main() -> int:
-    for line in sys.stdin:
-        raw = line.strip()
-        if not raw:
-            continue
-        try:
-            msg = json.loads(raw)
-        except json.JSONDecodeError as exc:
-            _send({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": f"Parse error: {exc}"}})
-            continue
-        if isinstance(msg, dict):
-            _handle(msg)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=MAX_CONCURRENT_REQUESTS) as pool:
+        for line in sys.stdin:
+            raw = line.strip()
+            if not raw:
+                continue
+            try:
+                msg = json.loads(raw)
+            except json.JSONDecodeError as exc:
+                _send({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": f"Parse error: {exc}"}})
+                continue
+            if not isinstance(msg, dict):
+                continue
+            if msg.get("method") == "tools/call" and msg.get("id") is not None:
+                fut = pool.submit(_handle, msg)
+                fut.add_done_callback(_log_future_error)
+            else:
+                _handle(msg)
     return 0
 
 

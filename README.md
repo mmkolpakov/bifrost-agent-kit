@@ -139,6 +139,7 @@ cd bifrost-agent-kit
 - **Codex CLI / Desktop:** see [clients/codex/README.md](clients/codex/README.md) — merge `clients/codex/config.snippet.toml` into `~/.codex/config.toml`, run `bifrost-sync-codex-catalog` (uses the local cooldown cache `~/.cache/bifrost/health.json` so degraded models auto-recover without static blocklists), and install `clients/codex/wrappers/{codex,chatgpt}` into `~/.local/bin` if your environment sets `HTTP_PROXY`.
 - **Antigravity:** merge `clients/antigravity/mcp_config.example.json` into `~/.gemini/config/mcp_config.json` (replace `$HOME` with your absolute home path).
 - **Claude Code:** merge `clients/claude-code/settings.example.json` into `~/.claude/settings.json`.
+- **Avoiding MCP context bloat without deleting tools:** keep global MCP servers lean (`required = false` + `enabled_tools` allowlists in `~/.codex/config.toml`, project-specific servers in repo `.codex/config.toml`, native Tool Search in Claude Code, and lazy/plugin-scoped servers in Antigravity). For large multi-server catalogs, Bifrost v2.9+ also exposes a native Streamable-HTTP MCP gateway at `/mcp` with Code Mode and per-client `tools_to_execute` filtering.
 
 ## Companion tool: session backup and portability
 
@@ -152,6 +153,7 @@ Session pack/restore, redacted Git archives, and cross-agent handoff live in a s
 | `0%` Anthropic prompt cache in Bifrost logs | Client omits `cache_control` markers | Use `presets/anthropic-cached.json` (`system` + `-1` injection points) |
 | `504 request timed out` on long reasoning / large prompts | Gateway timeout too low (`<300s`) or monolithic `20–50K` input on slow reasoning models | Set `default_request_timeout_in_seconds: 300`, keep `max_retries: 1`, and chunk long reasoning prompts to `5–7K` tokens (or use a native streaming client directly) |
 | `499 Request cancelled` at exact `120s` via Codex MCP | Codex CLI default MCP tool timeout (`120s`) cuts off slow reasoning calls | Set `tool_timeout_sec = 300` under `[mcp_servers.bifrost-models]` in `~/.codex/config.toml` |
+| Parallel `ask_model` calls timing out at `240–300s` (`499`) | Older single-threaded stdio `bifrost-mcp-server` (`<1.4.4`) serialized concurrent `tools/call` requests | Upgrade to `bifrost-mcp-server >= 1.4.4` (dispatches `tools/call` on a bounded `ThreadPoolExecutor` with locked stdout writes; tune via `BIFROST_MCP_MAX_WORKERS`, default `8`) or use `compare_models` |
 | `400` on `reasoning.effort: "ultra"` | Upstream Responses API max effort is `max` | Probe supported efforts with `bifrost-probe-models --efforts ...` |
 | `400 model_protocol_unsupported` on Claude | Claude model sent to an OpenAI provider prefix | Route via an Anthropic provider prefix + optional CEL redirect rule |
 | Empty or truncated answer from Anthropic thinking model via MCP | `max_tokens` too small (or direct caller passed a low `budget_tokens` alongside tight `max_tokens`) | Leave `max_tokens` unset (MCP defaults to `24576`, `40960` on `high`/`xhigh`/`max`, or `8192` on `claude-3`/Haiku, and forwards `output_config.effort`) and avoid pairing low `budget_tokens` with tight `max_tokens`; MCP warns on `stop_reason='max_tokens'` |
