@@ -39,6 +39,9 @@ _EXTERNAL_GROUNDING_TOOLS = frozenset({
     "query-docs",
     "search_web",
     "web_search",
+    "web_search_exa",
+    "web_fetch_exa",
+    "get_code_context_exa",
     "fetch_url",
     "read_url_content",
 })
@@ -50,11 +53,20 @@ _EXTERNAL_GROUNDING_PREFIXES = (
     "biorxiv_",
     "clinical_trials_",
     "context7",
+    "exa_",
+    "tavily_",
+    "searxng_",
 )
 
 
 def _is_external_grounding_tool(name: str) -> bool:
     low = name.strip().lower()
+    if low.startswith("mcp__"):
+        parts = low.split("__", 2)
+        if len(parts) == 3:
+            if parts[1] in ("exa", "context7", "tavily", "searxng"):
+                return True
+            low = parts[2]
     if low in _EXTERNAL_GROUNDING_TOOLS:
         return True
     return any(low.startswith(p) for p in _EXTERNAL_GROUNDING_PREFIXES)
