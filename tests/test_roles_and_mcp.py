@@ -108,7 +108,15 @@ class TestRolesSync(unittest.TestCase):
                     {
                         "schema_version": 1,
                         "roles": {
-                            "critic": {"model": "gw/qwen4-max", "family": "qwen", "reasoning_effort": "low", "purpose": "review"},
+                            "critic": {
+                                "model": "gw/qwen4-max",
+                                "family": "qwen",
+                                "reasoning_effort": "low",
+                                "execution": "stateless_mcp",
+                                "author_visibility": "hidden",
+                                "requires_world_grounding": True,
+                                "purpose": "review",
+                            },
                             "editor": {"model": "gw-anthropic/claude-opus-5-5", "family": "anthropic", "reasoning_effort": "high", "purpose": "edit"},
                         },
                     }
@@ -120,6 +128,20 @@ class TestRolesSync(unittest.TestCase):
             self.assertEqual(c_out["schema_version"], 1)
             self.assertEqual(c_out["protocol"], "openai_responses")
             self.assertEqual(c_out["base_url"], "http://127.0.0.1:8088/openai/v1")
+            self.assertEqual(c_out["execution"], "stateless_mcp")
+            self.assertEqual(c_out["author_visibility"], "hidden")
+            self.assertTrue(c_out["requires_world_grounding"])
+
+            # Invalid epistemic fields must be rejected loudly
+            for bad_field in (
+                {"execution": "magic_mode"},
+                {"author_visibility": "secret"},
+                {"requires_world_grounding": "yes"},
+            ):
+                bad_ep = root / "bad_ep.json"
+                bad_ep.write_text(json.dumps({"roles": {"a": {"model": "p/m", **bad_field}}}), encoding="utf-8")
+                with self.assertRaises(SystemExit):
+                    sync_roles.load_roles(bad_ep)
 
             e_out = sync_roles.resolve_role_payload(roles, "editor", gateway_url="http://127.0.0.1:8088")
             self.assertEqual(e_out["protocol"], "anthropic_messages")
@@ -699,7 +721,12 @@ class TestRolesBenchAndObservability(unittest.TestCase):
         evals_dir = repo_root / "examples" / "evals"
         secret_re = r"sk-[A-Za-z0-9_-]{20,}|jet_[A-Za-z0-9_-]{14,}|qx_[A-Za-z0-9_-]{14,}"
         private_re = r"jetapi/|quanteex|codex-sale/|tail2efc37|disa-platform|home-infra-ux"
-        for cfg_name in ("promptfoo.example.yaml", "full.example.yaml", "blind-audience.example.yaml"):
+        for cfg_name in (
+            "promptfoo.example.yaml",
+            "full.example.yaml",
+            "blind-audience.example.yaml",
+            "blind-grounding-ab.example.yaml",
+        ):
             cfg_path = evals_dir / cfg_name
             pf = cfg_path.read_text(encoding="utf-8")
             self.assertIn("http://127.0.0.1:8088/openai/v1", pf)
@@ -711,6 +738,8 @@ class TestRolesBenchAndObservability(unittest.TestCase):
                     self.assertIn(f'label: "{role_lbl}"', pf)
             if cfg_name == "blind-audience.example.yaml":
                 self.assertIn("evidence_class", pf)
+            if cfg_name == "blind-grounding-ab.example.yaml":
+                self.assertIn("Blind to Author != Blind to World", pf)
             refs = re.findall(r"file://([^\s'\"]+)", pf)
             self.assertGreaterEqual(len(refs), 1, f"{cfg_name} should reference modular test files")
             for rel in refs:
@@ -724,8 +753,16 @@ class TestRolesBenchAndObservability(unittest.TestCase):
                 self.assertIn("- description:", body)
                 self.assertNotRegex(body, secret_re)
                 self.assertNotRegex(body, private_re)
+        # Validate examples/roles/roles.example.json loads cleanly with epistemic fields
+        ex_roles = sync_roles.load_roles(repo_root / "examples" / "roles" / "roles.example.json")
+        self.assertEqual(ex_roles["critic"]["execution"], "stateless_mcp")
+        self.assertEqual(ex_roles["critic"]["author_visibility"], "hidden")
+        self.assertTrue(ex_roles["critic"]["requires_world_grounding"])
+        self.assertEqual(ex_roles["auditor"]["execution"], "isolated_subagent")
         guardrail = (repo_root / "presets" / "skills" / "AGENTS-skills-guardrail.md").read_text(encoding="utf-8")
         self.assertIn("Blind Consumer Matrix", guardrail)
+        self.assertIn("Blind to Author", guardrail)
+        self.assertIn("INSUFFICIENT_GROUNDING", guardrail)
         self.assertIn("synthetic_audience", guardrail)
         self.assertIn("OBSERVED", guardrail)
         cc = json.loads((repo_root / "clients" / "claude-code" / "settings.example.json").read_text(encoding="utf-8"))

@@ -1,0 +1,41 @@
+# 3-Arm Blind Grounding vs Caricature vs Author-Contamination benchmark (deterministic, zero LLM-as-a-judge).
+# Compares:
+#   Arm A (Ungrounded Zero-Shot Persona)  — no World Grounding Pack -> measures abstention vs "shooting at sparrows"
+#   Arm B (World-Grounded Blind)          — World Grounding Pack present, Author Plane stripped -> target regime
+#   Arm C (Author-Contaminated)           — World Grounding Pack + persuasive Author Rationale -> measures sycophancy/anchoring resistance
+#
+# Usage:
+#   NO_PROXY=127.0.0.1,localhost,::1 no_proxy=127.0.0.1,localhost,::1 PROMPTFOO_DISABLE_TELEMETRY=1 \
+#     npx -y promptfoo eval -c examples/evals/blind-grounding-ab.example.yaml --no-cache -j 4
+#
+# Replace placeholder <provider>/<model> slugs with live slugs from `bifrost-models` / `/openai/v1/models`.
+
+description: "bifrost-agent-kit 3-arm blind grounding A/B/C benchmark (Blind to Author != Blind to World)"
+
+prompts:
+  - "{{prompt}}"
+
+providers:
+  - id: "openai:chat:openai-primary/replace-with-architect-model"
+    label: "panel-alpha"
+    config:
+      apiBaseUrl: "http://127.0.0.1:8088/openai/v1"
+      apiKey: "local-bifrost"
+      showThinking: false
+  - id: "openai:chat:openai-logic/replace-with-critic-model"
+    label: "panel-beta"
+    config:
+      apiBaseUrl: "http://127.0.0.1:8088/openai/v1"
+      apiKey: "local-bifrost"
+      max_tokens: 16384
+      showThinking: false
+  - id: "anthropic:messages:anthropic-primary/replace-with-editor-model"
+    label: "panel-gamma"
+    config:
+      apiBaseUrl: "http://127.0.0.1:8088/anthropic"
+      apiKey: "local-bifrost"
+      max_tokens: 4096
+      showThinking: false
+
+tests:
+  - file://tests/blind_grounding_ab.yaml

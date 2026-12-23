@@ -27,6 +27,8 @@ SCHEMA_VERSION = 1
 DEFAULT_BIFROST_URL = os.environ.get("BIFROST_BASE_URL", "http://127.0.0.1:8088").rstrip("/")
 _ROLE_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 _VALID_EFFORTS = {"none", "minimal", "low", "medium", "high", "xhigh", "max"}
+_VALID_EXECUTIONS = {"stateless_mcp", "isolated_subagent"}
+_VALID_AUTHOR_VIS = {"hidden", "scoped", "full"}
 
 
 def load_roles(path: Path) -> dict[str, dict[str, Any]]:
@@ -56,12 +58,28 @@ def load_roles(path: Path) -> dict[str, dict[str, Any]]:
         effort = str(spec.get("reasoning_effort") or "").strip()
         if effort and effort not in _VALID_EFFORTS:
             raise SystemExit(f"Role {name!r} has invalid reasoning_effort {effort!r}.")
+        execution = str(spec.get("execution") or "").strip()
+        if execution and execution not in _VALID_EXECUTIONS:
+            raise SystemExit(
+                f"Role {name!r} has invalid execution {execution!r}; expected one of {sorted(_VALID_EXECUTIONS)}."
+            )
+        author_vis = str(spec.get("author_visibility") or "").strip()
+        if author_vis and author_vis not in _VALID_AUTHOR_VIS:
+            raise SystemExit(
+                f"Role {name!r} has invalid author_visibility {author_vis!r}; expected one of {sorted(_VALID_AUTHOR_VIS)}."
+            )
+        req_wg = spec.get("requires_world_grounding")
+        if req_wg is not None and not isinstance(req_wg, bool):
+            raise SystemExit(f"Role {name!r} field requires_world_grounding must be boolean, got {req_wg!r}.")
         cleaned[name] = {
             "model": model,
             "family": str(spec.get("family") or "").strip(),
             "reasoning_effort": effort,
             "provider": str(spec.get("model_provider") or "bifrost").strip(),
             "purpose": str(spec.get("purpose") or "").strip(),
+            "execution": execution,
+            "author_visibility": author_vis,
+            "requires_world_grounding": req_wg,
         }
     return cleaned
 
@@ -100,7 +118,7 @@ def resolve_role_payload(
     spec = roles[name]
     gw = gateway_url.rstrip("/")
     is_anthropic = "-anthropic/" in spec["model"] or spec["model"].startswith("anthropic/")
-    return {
+    payload = {
         "schema_version": SCHEMA_VERSION,
         "role": name,
         "model": spec["model"],
@@ -111,6 +129,13 @@ def resolve_role_payload(
         "protocol": "anthropic_messages" if is_anthropic else "openai_responses",
         "base_url": f"{gw}/anthropic" if is_anthropic else f"{gw}/openai/v1",
     }
+    if spec.get("execution"):
+        payload["execution"] = spec["execution"]
+    if spec.get("author_visibility"):
+        payload["author_visibility"] = spec["author_visibility"]
+    if spec.get("requires_world_grounding") is not None:
+        payload["requires_world_grounding"] = spec["requires_world_grounding"]
+    return payload
 
 
 def render_profile_file(name: str, spec: dict[str, Any]) -> str:
