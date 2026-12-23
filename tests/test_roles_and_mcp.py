@@ -415,6 +415,160 @@ class TestMcpRolesAndAnthropicTruncation(unittest.TestCase):
             self.assertIn("WARNING: response incomplete", m_rtext)
             self.assertIn("in=0/cached=0/out=0", m_rfooter)
 
+    def test_sse_streaming_all_protocols_fallback_timeout_and_toggle(self) -> None:
+        import io
+        import socket
+        import time
+
+        class FakeStreamResp:
+            def __init__(self, chunks: list[bytes | Exception], content_type: str = "text/event-stream") -> None:
+                self._chunks: list[bytes | Exception] = []
+                for c in chunks:
+                    if isinstance(c, bytes):
+                        self._chunks.extend(c.splitlines(keepends=True))
+                    else:
+                        self._chunks.append(c)
+                self.headers = {"Content-Type": content_type}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def readline(self) -> bytes:
+                if not self._chunks:
+                    return b""
+                item = self._chunks.pop(0)
+                if isinstance(item, Exception):
+                    raise item
+                return item
+
+            def read(self) -> bytes:
+                out = b"".join(c for c in self._chunks if isinstance(c, bytes))
+                self._chunks.clear()
+                return out
+
+        # 1. Anthropic SSE (with leading ping comment + data-only event + thinking + text + usage + stop_reason)
+        anth_stream = FakeStreamResp([
+            b": keepalive\n",
+            b"\n",
+            b'data: {"type":"message_start","message":{"usage":{"input_tokens":120,"cache_read_input_tokens":80}}}\n',
+            b"\n",
+            b'event: content_block_start\n',
+            b'data: {"type":"content_block_start","content_block":{"type":"thinking","thinking":""}}\n',
+            b"\n",
+            b'event: content_block_delta\n',
+            b'data: {"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"plan..."}}\n',
+            b"\n",
+            b'event: content_block_start\n',
+            b'data: {"type":"content_block_start","content_block":{"type":"text","text":""}}\n',
+            b"\n",
+            b'event: content_block_delta\n',
+            b'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"Hello "}}\n',
+            b"\n",
+            b'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"world!"}}\n',
+            b"\n",
+            b'event: message_delta\n',
+            b'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":42}}\n',
+            b"\n",
+        ])
+        with mock.patch.object(mcp_server._DIRECT_OPENER, "open", return_value=anth_stream):
+            res = mcp_server._http_json("POST", "http://127.0.0.1:8088/anthropic/v1/messages", body={"model": "m", "stream": True}, timeout_s=30)
+        self.assertEqual(res["stop_reason"], "end_turn")
+        self.assertEqual(res["usage"]["input_tokens"], 120)
+        self.assertEqual(res["usage"]["cache_read_input_tokens"], 80)
+        self.assertEqual(res["usage"]["output_tokens"], 42)
+        self.assertEqual(mcp_server._extract_text_blocks(res["content"]), "Hello world!")
+        self.assertNotIn("text", res)
+
+        # 2. OpenAI Responses SSE (deltas + completed, plus incomplete and data-only response.failed)
+        resp_stream = FakeStreamResp([
+            b'event: response.output_text.delta\n',
+            b'data: {"type":"response.output_text.delta","delta":"Part 1 "}\n',
+            b"\n",
+            b'data: {"type":"response.output_text.delta","delta":"Part 2"}\n',
+            b"\n",
+            b'event: response.completed\n',
+            b'data: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":50,"output_tokens":10}}}\n',
+            b"\n",
+        ])
+        with mock.patch.object(mcp_server._DIRECT_OPENER, "open", return_value=resp_stream):
+            r_ok = mcp_server._http_json("POST", "http://127.0.0.1:8088/openai/v1/responses", body={"model": "m", "stream": True}, timeout_s=30)
+        self.assertEqual(r_ok["status"], "completed")
+        self.assertEqual(r_ok["output_text"], "Part 1 Part 2")
+        self.assertEqual(r_ok["usage"]["output_tokens"], 10)
+
+        resp_inc = FakeStreamResp([
+            b'data: {"type":"response.output_text.delta","delta":"Cut"}\n\n',
+            b'data: {"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}}}\n\n',
+        ])
+        with mock.patch.object(mcp_server._DIRECT_OPENER, "open", return_value=resp_inc):
+            r_inc = mcp_server._http_json("POST", "http://127.0.0.1:8088/openai/v1/responses", body={"model": "m", "stream": True}, timeout_s=30)
+        self.assertEqual(r_inc["status"], "incomplete")
+        self.assertEqual(r_inc["output_text"], "Cut")
+
+        resp_fail = FakeStreamResp([
+            b'data: {"type":"response.failed","response":{"error":{"message":"upstream boom"}}}\n\n',
+        ])
+        with mock.patch.object(mcp_server._DIRECT_OPENER, "open", return_value=resp_fail):
+            with self.assertRaises(RuntimeError):
+                mcp_server._http_json("POST", "http://127.0.0.1:8088/openai/v1/responses", body={"model": "m", "stream": True}, timeout_s=30)
+
+        # 3. OpenAI Chat SSE (deltas + finish_reason + trailing usage + [DONE] + data-only error)
+        chat_stream = FakeStreamResp([
+            b'data: {"choices":[{"delta":{"content":"Hi "},"finish_reason":null}]}\n\n',
+            b'data: {"choices":[{"delta":{"content":"there"},"finish_reason":"stop"}]}\n\n',
+            b'data: {"choices":[],"usage":{"prompt_tokens":15,"completion_tokens":5}}\n\n',
+            b"data: [DONE]\n\n",
+        ])
+        with mock.patch.object(mcp_server._DIRECT_OPENER, "open", return_value=chat_stream):
+            c_ok = mcp_server._http_json("POST", "http://127.0.0.1:8088/openai/v1/chat/completions", body={"model": "m", "stream": True}, timeout_s=30)
+        self.assertEqual(c_ok["choices"][0]["message"]["content"], "Hi there")
+        self.assertEqual(c_ok["choices"][0]["finish_reason"], "stop")
+        self.assertEqual(c_ok["usage"]["completion_tokens"], 5)
+
+        chat_err = FakeStreamResp([b'data: {"error":{"message":"rate limit"}}\n\n'])
+        with mock.patch.object(mcp_server._DIRECT_OPENER, "open", return_value=chat_err):
+            with self.assertRaises(RuntimeError):
+                mcp_server._http_json("POST", "http://127.0.0.1:8088/openai/v1/chat/completions", body={"model": "m", "stream": True}, timeout_s=30)
+
+        # 4. Plain JSON fallback even when stream=True was requested
+        plain_json = FakeStreamResp([b'{"status":"completed","output_text":"direct json"}'], content_type="application/json")
+        with mock.patch.object(mcp_server._DIRECT_OPENER, "open", return_value=plain_json):
+            p_ok = mcp_server._http_json("POST", "http://127.0.0.1:8088/openai/v1/responses", body={"model": "m", "stream": True}, timeout_s=30)
+        self.assertEqual(p_ok["output_text"], "direct json")
+
+        # 5. Mid-stream timeout returns partial output cleanly; zero-text timeout raises TimeoutError
+        partial_timeout = FakeStreamResp([
+            b'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"Partial answer"}}\n',
+            socket.timeout("timed out"),
+        ])
+        with mock.patch.object(mcp_server._DIRECT_OPENER, "open", return_value=partial_timeout):
+            t_part = mcp_server._http_json("POST", "http://127.0.0.1:8088/anthropic/v1/messages", body={"model": "m", "stream": True}, timeout_s=30)
+        self.assertEqual(t_part["stop_reason"], "max_tokens")
+        self.assertEqual(mcp_server._extract_text_blocks(t_part["content"]), "Partial answer")
+        self.assertNotIn("text", t_part)
+
+        empty_timeout = FakeStreamResp([socket.timeout("timed out")])
+        with mock.patch.object(mcp_server._DIRECT_OPENER, "open", return_value=empty_timeout):
+            with self.assertRaises(TimeoutError):
+                mcp_server._http_json("POST", "http://127.0.0.1:8088/openai/v1/responses", body={"model": "m", "stream": True}, timeout_s=30)
+
+        # 6. BIFROST_MCP_STREAM toggle (default True; 0/false/no/off disables stream key)
+        for off_val in ("0", "false", "no", "off"):
+            with mock.patch.dict(os.environ, {"BIFROST_MCP_STREAM": off_val}):
+                self.assertFalse(mcp_server._streaming_enabled())
+                with mock.patch.object(mcp_server, "_http_json", return_value={"output_text": "ok", "usage": {}}) as m_http:
+                    mcp_server._call_responses("gw/m", "hi", [{"role": "user", "content": "hi"}], None, None, None, None, 30)
+                    self.assertNotIn("stream", m_http.call_args.kwargs["body"])
+        with mock.patch.dict(os.environ, {"BIFROST_MCP_STREAM": "1"}):
+            self.assertTrue(mcp_server._streaming_enabled())
+            with mock.patch.object(mcp_server, "_http_json", return_value={"choices": [{"message": {"content": "ok"}}], "usage": {}}) as m_chat:
+                mcp_server._call_chat("gw-chat/m", [{"role": "user", "content": "hi"}], None, None, None, None, 30)
+                self.assertTrue(m_chat.call_args.kwargs["body"].get("stream"))
+                self.assertNotIn("stream_options", m_chat.call_args.kwargs["body"])
+
 
 class TestRolesBenchAndObservability(unittest.TestCase):
     def test_static_graders_pass_and_reject(self) -> None:

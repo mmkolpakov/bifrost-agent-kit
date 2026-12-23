@@ -9,6 +9,7 @@ import json
 import os
 import re
 import sqlite3
+import socket
 import statistics
 import subprocess
 import sys
@@ -71,7 +72,7 @@ CHAT_PROVIDERS = {
 }
 
 SERVER_NAME = "bifrost-models"
-SERVER_VERSION = "1.4.4"
+SERVER_VERSION = "1.5.0"
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
 
 DEFAULT_SERVER_INSTRUCTIONS = (
@@ -79,6 +80,8 @@ DEFAULT_SERVER_INSTRUCTIONS = (
     "Use list_models to discover available <provider>/<model> slugs dynamically, "
     "ask_model (by model slug or abstract role from roles.json) for a single call, "
     "compare_models (by models or roles) for parallel second opinions, "
+    "SSE streaming is enabled by default for long-running calls, and compare_models is preferred "
+    "over separate ask_model calls when an MCP host serializes parallel calls, "
     "run_codex_task to delegate coding tasks to local Codex CLI, and "
     "bifrost_status to inspect gateway health, roles, budgets, and recent usage."
 )
@@ -101,7 +104,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "ask_model",
-        "description": "Send a single-turn or multi-turn prompt to any model routed through local Bifrost (specify either an explicit 'model' slug or an abstract 'role' from ~/.config/bifrost/roles.json). Parallel ask_model calls execute concurrently; for parallel multi-model/council opinions on the same prompt, compare_models is also available.",
+        "description": "Send a single-turn or multi-turn prompt to any model routed through local Bifrost (specify either an explicit 'model' slug or an abstract 'role' from ~/.config/bifrost/roles.json). SSE streaming is enabled by default for long-running calls. Prefer compare_models over separate ask_model calls when an MCP host serializes parallel calls.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -137,7 +140,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "compare_models",
-        "description": "Query 2 to 6 Bifrost models or abstract roles in parallel on the same prompt (and optional images) and return responses side by side.",
+        "description": "Query 2 to 6 Bifrost models or abstract roles in parallel on the same prompt (and optional images) and return responses side by side. SSE streaming is enabled by default.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -225,7 +228,8 @@ def _http_json(
     headers: dict[str, str] | None = None,
     timeout_s: int = 180,
 ) -> dict[str, Any]:
-    req_headers = {"Accept": "application/json"}
+    streaming = bool(body and body.get("stream") is True)
+    req_headers = {"Accept": "text/event-stream, application/json" if streaming else "application/json"}
     data = None
     if body is not None:
         data = json.dumps(body).encode("utf-8")
@@ -233,9 +237,12 @@ def _http_json(
     if headers:
         req_headers.update(headers)
     req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
+    deadline = time.monotonic() + timeout_s
     try:
         with _DIRECT_OPENER.open(req, timeout=timeout_s) as resp:
-            return json.loads(resp.read().decode("utf-8", errors="replace"))
+            if not streaming:
+                return json.loads(resp.read().decode("utf-8", errors="replace"))
+            return _read_streaming_response(resp, url, deadline)
     except urllib.error.HTTPError as exc:
         err_body = ""
         try:
@@ -245,6 +252,198 @@ def _http_json(
         raise RuntimeError(f"HTTP {exc.code} from {url}: {err_body or exc.reason}") from None
     except urllib.error.URLError as exc:
         raise RuntimeError(f"Connection error calling {url}: {exc.reason}") from None
+
+
+def _set_response_socket_timeout(resp: Any, timeout_s: float) -> None:
+    fp = getattr(resp, "fp", None)
+    raw = getattr(fp, "raw", None)
+    sock = getattr(raw, "_sock", None) or getattr(fp, "_sock", None)
+    if sock is not None and hasattr(sock, "settimeout"):
+        sock.settimeout(max(0.01, timeout_s))
+
+
+def _stream_protocol(url: str) -> str:
+    if "/anthropic/" in url:
+        return "anthropic"
+    if "/chat/completions" in url:
+        return "chat"
+    return "responses"
+
+
+def _stream_timeout_result(protocol: str, state: dict[str, Any]) -> dict[str, Any]:
+    if protocol == "anthropic":
+        visible = _extract_text_blocks(state.get("content"))
+        if not visible:
+            raise TimeoutError("Timed out while waiting for streamed response")
+        out = dict(state)
+        out["stop_reason"] = "max_tokens"
+        return out
+    if protocol == "chat":
+        choices = state.get("choices")
+        first = _as_dict(choices[0]) if isinstance(choices, list) and choices else {}
+        visible = _extract_text_blocks(_as_dict(first.get("message")).get("content"))
+        if not visible:
+            raise TimeoutError("Timed out while waiting for streamed response")
+        out = {"choices": [{"message": {"content": visible}, "finish_reason": "length"}]}
+        if state.get("usage"):
+            out["usage"] = state["usage"]
+        return out
+    visible = str(state.get("output_text") or "")
+    if not visible:
+        raise TimeoutError("Timed out while waiting for streamed response")
+    out = dict(state)
+    out["status"] = "incomplete"
+    out["incomplete_details"] = {"reason": "timeout"}
+    out["output_text"] = visible
+    return out
+
+
+def _effective_sse_event(event: str, data: dict[str, Any]) -> str:
+    if event and event != "message":
+        return event
+    dtype = data.get("type")
+    if isinstance(dtype, str) and dtype:
+        return dtype
+    if isinstance(data.get("error"), dict):
+        return "error"
+    return event or "message"
+
+
+def _assemble_sse(protocol: str, events: list[tuple[str, dict[str, Any]]]) -> dict[str, Any]:
+    if protocol == "anthropic":
+        content: list[dict[str, Any]] = []
+        usage: dict[str, Any] = {}
+        stop_reason = None
+        for raw_event, data in events:
+            event = _effective_sse_event(raw_event, data)
+            if event == "error":
+                raise RuntimeError(f"Streaming error: {json.dumps(data, ensure_ascii=False)}")
+            if event == "message_start":
+                usage.update(_as_dict(_as_dict(data.get("message")).get("usage")))
+            elif event == "content_block_start":
+                block = _as_dict(data.get("content_block"))
+                kind = block.get("type")
+                if kind in ("text", "thinking"):
+                    key = "text" if kind == "text" else "thinking"
+                    content.append({"type": kind, key: block.get(key, "")})
+            elif event == "content_block_delta":
+                delta = _as_dict(data.get("delta"))
+                kind = delta.get("type")
+                key = "text" if kind == "text_delta" else "thinking" if kind == "thinking_delta" else None
+                if key:
+                    block_type = "text" if key == "text" else "thinking"
+                    if not content or content[-1].get("type") != block_type:
+                        content.append({"type": block_type, key: ""})
+                    content[-1][key] = content[-1].get(key, "") + str(delta.get(key, ""))
+            elif event == "message_delta":
+                stop_reason = _as_dict(data.get("delta")).get("stop_reason") or stop_reason
+                usage.update(_as_dict(data.get("usage")))
+        return {"content": content, "stop_reason": stop_reason, "usage": usage}
+
+    if protocol == "chat":
+        parts: list[str] = []
+        finish_reason = None
+        usage: dict[str, Any] = {}
+        for raw_event, data in events:
+            event = _effective_sse_event(raw_event, data)
+            if event == "error":
+                raise RuntimeError(f"Streaming error: {json.dumps(data, ensure_ascii=False)}")
+            choices = data.get("choices")
+            choice = _as_dict(choices[0]) if isinstance(choices, list) and choices else {}
+            delta = _as_dict(choice.get("delta"))
+            if isinstance(delta.get("content"), str):
+                parts.append(delta["content"])
+            finish_reason = choice.get("finish_reason") or finish_reason
+            if isinstance(data.get("usage"), dict):
+                usage.update(data["usage"])
+        result: dict[str, Any] = {"choices": [{"message": {"content": "".join(parts)}, "finish_reason": finish_reason}]}
+        if usage:
+            result["usage"] = usage
+        return result
+
+    parts = []
+    final_response: dict[str, Any] | None = None
+    for raw_event, data in events:
+        event = _effective_sse_event(raw_event, data)
+        if event in ("error", "response.failed"):
+            raise RuntimeError(f"Streaming error: {json.dumps(data, ensure_ascii=False)}")
+        if event == "response.output_text.delta" and isinstance(data.get("delta"), str):
+            parts.append(data["delta"])
+        if event in ("response.completed", "response.incomplete") and isinstance(data.get("response"), dict):
+            final_response = dict(data["response"])
+    result = final_response or {}
+    if parts and not result.get("output_text"):
+        result["output_text"] = "".join(parts)
+    return result
+
+
+def _flush_sse_event(event_name: str, data_lines: list[str], events: list[tuple[str, dict[str, Any]]]) -> None:
+    if not data_lines:
+        return
+    try:
+        parsed = json.loads("\n".join(data_lines))
+    except json.JSONDecodeError:
+        return
+    if isinstance(parsed, dict):
+        events.append((event_name or "message", parsed))
+
+
+def _read_streaming_response(resp: Any, url: str, deadline: float) -> dict[str, Any]:
+    protocol = _stream_protocol(url)
+    hdrs = getattr(resp, "headers", None)
+    content_type = str(hdrs.get("Content-Type", "") if hdrs is not None and hasattr(hdrs, "get") else "").lower()
+    events: list[tuple[str, dict[str, Any]]] = []
+    data_lines: list[str] = []
+    event_name = ""
+    detected = False
+    is_sse = content_type.startswith("text/event-stream")
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            _flush_sse_event(event_name, data_lines, events)
+            return _stream_timeout_result(protocol, _assemble_sse(protocol, events))
+        _set_response_socket_timeout(resp, min(120.0, remaining))
+        try:
+            line = resp.readline()
+        except (socket.timeout, TimeoutError):
+            _flush_sse_event(event_name, data_lines, events)
+            return _stream_timeout_result(protocol, _assemble_sse(protocol, events))
+        if not line:
+            _flush_sse_event(event_name, data_lines, events)
+            break
+        if isinstance(line, bytes):
+            line = line.decode("utf-8", errors="replace")
+        line = line.rstrip("\r\n")
+        if not detected:
+            stripped = line.lstrip()
+            if not stripped or stripped.startswith(":"):
+                continue
+            detected = True
+            is_sse = is_sse or stripped.startswith("event:") or stripped.startswith("data:")
+            if not is_sse:
+                rest = resp.read()
+                if isinstance(rest, bytes):
+                    rest = rest.decode("utf-8", errors="replace")
+                return json.loads(line + rest)
+        if line.startswith(":"):
+            continue
+        if line.startswith("event:"):
+            event_name = line[6:].strip()
+        elif line.startswith("data:"):
+            value = line[5:].lstrip()
+            if value == "[DONE]":
+                _flush_sse_event(event_name, data_lines, events)
+                event_name, data_lines = "", []
+            else:
+                data_lines.append(value)
+        elif not line and data_lines:
+            _flush_sse_event(event_name, data_lines, events)
+            event_name, data_lines = "", []
+    return _assemble_sse(protocol, events) if (is_sse or events) else {}
+
+
+def _streaming_enabled() -> bool:
+    return os.environ.get("BIFROST_MCP_STREAM", "").strip().lower() not in {"0", "false", "no", "off"}
 
 
 def _ro_sqlite_connect(path: str) -> sqlite3.Connection:
@@ -539,6 +738,8 @@ def _call_anthropic(
     anth_eff = _anthropic_effort(model, reasoning_effort)
     if anth_eff:
         payload["output_config"] = {"effort": anth_eff}
+    if _streaming_enabled():
+        payload["stream"] = True
 
     url = f"{BIFROST_BASE_URL}/anthropic/v1/messages"
     role_val = role_tag or "direct"
@@ -598,6 +799,8 @@ def _call_chat(
         payload["temperature"] = float(temperature)
     if reasoning_effort:
         payload["reasoning_effort"] = reasoning_effort
+    if _streaming_enabled():
+        payload["stream"] = True
 
     url = f"{BIFROST_BASE_URL}/openai/v1/chat/completions"
     role_val = role_tag or "direct"
@@ -682,6 +885,8 @@ def _call_responses(
         payload["temperature"] = float(temperature)
     if reasoning_effort:
         payload["reasoning"] = {"effort": reasoning_effort}
+    if _streaming_enabled():
+        payload["stream"] = True
 
     url = f"{BIFROST_BASE_URL}/openai/v1/responses"
     role_val = role_tag or "direct"
