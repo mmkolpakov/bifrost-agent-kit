@@ -937,6 +937,44 @@ class TestRolesBenchAndObservability(unittest.TestCase):
         self.assertEqual(cc["env"].get("ENABLE_TOOL_SEARCH"), "auto")
         self.assertEqual(cc["env"].get("ANTHROPIC_BASE_URL"), "http://127.0.0.1:8088/anthropic")
 
+    def test_thread_commits_quoted_warning_text_and_old_logs_schema(self) -> None:
+        # 1) Assistant reply quoting literal '[WARNING: output truncated by proxy]' MUST still commit to thread_id,
+        #    while a real server-flagged truncation footer (' | truncated]') skips commit!
+        def fake_resp(model, *args, **kwargs):
+            return "Log line was: [WARNING: output truncated by proxy]", "[gw/m | 10ms]"
+
+        with mock.patch.object(mcp_server, "_call_responses", side_effect=fake_resp):
+            out = mcp_server.tool_ask_model(
+                {"model": "gw/m", "thread_id": "t-warn-quote", "reset_thread": True, "prompt": "quote warning"}
+            )
+            self.assertIn("[thread=t-warn-quote turns=1]", out)
+
+        def fake_trunc(model, *args, **kwargs):
+            return "partial...", "[gw/m | 10ms | in=10/cached=0/out=100 | truncated]"
+
+        with mock.patch.object(mcp_server, "_call_responses", side_effect=fake_trunc):
+            out2 = mcp_server.tool_ask_model(
+                {"model": "gw/m", "thread_id": "t-warn-quote", "prompt": "next"}
+            )
+            self.assertNotIn("[thread=t-warn-quote", out2)
+
+        # 2) format_observability_report works on older logs.db missing cached_read_tokens / stop_reason / user_agent
+        import sqlite3
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "old_logs.db"
+            con = sqlite3.connect(db)
+            con.execute(
+                "CREATE TABLE logs (provider TEXT, model TEXT, status TEXT, latency REAL, "
+                "prompt_tokens INT, completion_tokens INT, cost REAL, timestamp TEXT)"
+            )
+            con.execute(
+                "INSERT INTO logs VALUES ('gw', 'm1', 'success', 120.0, 100, 50, 0.001, datetime('now'))"
+            )
+            con.commit()
+            con.close()
+            rep = roles_bench.format_observability_report(db, days=7)
+            self.assertIn("gw/m1", rep)
+
 
 if __name__ == "__main__":
     unittest.main()

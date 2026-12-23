@@ -353,8 +353,11 @@ def format_observability_report(logs_db: Path, days: int = 7, roles_path: Path |
         cols = {str(r[1]) for r in con.execute("PRAGMA table_info(logs)").fetchall()}
         has_tools_col = "tool_call_names" in cols
         t_expr = "tool_call_names" if has_tools_col else "''"
+        sr_expr = "stop_reason" if "stop_reason" in cols else "''"
+        cr_expr = "cached_read_tokens" if "cached_read_tokens" in cols else "0"
+        ua_expr = "user_agent" if "user_agent" in cols else "''"
         rows = con.execute(
-            f"SELECT provider, model, status, stop_reason, latency, prompt_tokens, cached_read_tokens, completion_tokens, cost, user_agent, {t_expr} "
+            f"SELECT provider, model, status, {sr_expr}, latency, prompt_tokens, {cr_expr}, completion_tokens, cost, {ua_expr}, {t_expr} "
             "FROM logs WHERE model != '' AND timestamp >= datetime('now', ?)",
             (f"-{days} days",),
         ).fetchall()

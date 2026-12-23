@@ -73,7 +73,7 @@ CHAT_PROVIDERS = {
 }
 
 SERVER_NAME = "bifrost-models"
-SERVER_VERSION = "1.7.0"
+SERVER_VERSION = "1.7.1"
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
 MAX_THREADS = 64
 MAX_THREAD_TURNS = 40
@@ -878,6 +878,7 @@ def _call_anthropic(
 
     stop = resp.get("stop_reason") or ""
     text = _extract_text_blocks(resp.get("content"))
+    truncated = False
     if not text and isinstance(resp.get("content"), list):
         thinking_parts = [
             b.get("thinking", "")
@@ -885,8 +886,10 @@ def _call_anthropic(
             if isinstance(b, dict) and b.get("type") == "thinking" and isinstance(b.get("thinking"), str)
         ]
         if thinking_parts:
+            truncated = True
             text = f"(only thinking tokens before stop_reason={stop or 'unknown'!r}; raise max_tokens above {eff_max_tokens})\n\n" + "".join(thinking_parts)[:1500]
     if stop == "max_tokens" and "stop_reason=" not in text:
+        truncated = True
         prefix = f"{text.rstrip()}\n\n" if text.strip() else ""
         text = f"{prefix}[WARNING: output truncated at stop_reason='max_tokens' (max_tokens={eff_max_tokens}); thinking + text exhausted the budget — raise max_tokens.]"
 
@@ -900,7 +903,8 @@ def _call_anthropic(
         pct = f" ({int(round(100.0 * cache_r / tot_in))}%)" if tot_in > 0 and cache_r > 0 else ""
         tok += f" cache_r={cache_r}{pct} cache_w={cache_w}"
     tok += f" out={_safe_int(u.get('output_tokens'))}"
-    return text, f"[{model} | {ms}ms | {tok}]"
+    trunc_tag = " | truncated" if truncated else ""
+    return text, f"[{model} | {ms}ms | {tok}{trunc_tag}]"
 
 
 def _call_chat(
@@ -953,7 +957,9 @@ def _call_chat(
     out_tok = _safe_int(u.get("completion_tokens"))
     reasoning_tok = _safe_int(_as_dict(u.get("completion_tokens_details")).get("reasoning_tokens"))
 
+    truncated = False
     if finish_reason == "length":
+        truncated = True
         meta = ["finish_reason='length'"]
         if "max_tokens" in payload:
             meta.append(f"max_tokens={payload['max_tokens']}")
@@ -962,6 +968,7 @@ def _call_chat(
         prefix = f"{text.rstrip()}\n\n" if text.strip() else ""
         text = f"{prefix}[WARNING: output truncated ({', '.join(meta)}); reasoning + text exhausted the budget — omit max_tokens or raise it.]"
     elif not text.strip() and (reasoning_tok > 0 or out_tok > 0):
+        truncated = True
         meta = [f"out={out_tok}"]
         if reasoning_tok > 0:
             meta.append(f"reasoning_tokens={reasoning_tok}")
@@ -972,7 +979,8 @@ def _call_chat(
     tok = f"in={_safe_int(u.get('prompt_tokens'))}/cached={cached}/out={out_tok}"
     if reasoning_tok > 0:
         tok += f"/reasoning={reasoning_tok}"
-    return text, f"[{model} | {ms}ms | {tok}]"
+    trunc_tag = " | truncated" if truncated else ""
+    return text, f"[{model} | {ms}ms | {tok}{trunc_tag}]"
 
 
 def _call_responses(
@@ -1049,7 +1057,9 @@ def _call_responses(
 
     status = str(resp.get("status") or "")
     inc_reason = str(_as_dict(resp.get("incomplete_details")).get("reason") or "")
+    truncated = False
     if status == "incomplete":
+        truncated = True
         meta = ["status='incomplete'"]
         if inc_reason:
             meta.append(f"reason={inc_reason!r}")
@@ -1061,6 +1071,7 @@ def _call_responses(
         hint = "reasoning + text exhausted the budget — omit max_tokens or raise it." if inc_reason == "max_output_tokens" else "response stopped before completion."
         text = f"{prefix}[WARNING: response incomplete ({', '.join(meta)}); {hint}]"
     elif not text.strip() and (reasoning_tok > 0 or out_tok > 0):
+        truncated = True
         meta = [f"out={out_tok}"]
         if reasoning_tok > 0:
             meta.append(f"reasoning_tokens={reasoning_tok}")
@@ -1071,7 +1082,8 @@ def _call_responses(
     tok = f"in={_safe_int(u.get('input_tokens'))}/cached={cached}/out={out_tok}"
     if reasoning_tok > 0:
         tok += f"/reasoning={reasoning_tok}"
-    return text, f"[{model} | {ms}ms | {tok}]"
+    trunc_tag = " | truncated" if truncated else ""
+    return text, f"[{model} | {ms}ms | {tok}{trunc_tag}]"
 
 
 def _resolve_role_fallbacks(role: str | None, primary_model: str, roles_path: str | None = None) -> list[str]:
@@ -1153,7 +1165,7 @@ def tool_ask_model(args: dict[str, Any]) -> str:
                 role_tag=used_role, images=images, cache_prefix=eff_prefix,
             )
 
-        if thread_id and text and "[WARNING:" not in text and not text.startswith("(only thinking tokens"):
+        if thread_id and text and not footer.endswith(" | truncated]"):
             turns = _thread_commit(thread_id, cand_model, eff_system, eff_prefix, new_msgs, text)
             footer = f"[thread={thread_id} turns={turns}] {footer}"
         if cand_model != primary_model:

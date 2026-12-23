@@ -340,6 +340,16 @@ def main() -> int:
 
     raw_models = data.get("data") or data.get("models") or []
     health_store = load_health(args.health)
+
+    def _active_degraded(store: dict[str, Any]) -> set[str]:
+        out: set[str] = set()
+        for item in raw_models:
+            slug = str((item or {}).get("id") or (item or {}).get("slug") or "").strip()
+            if slug and effective_status(store, slug)[0] == "degraded":
+                out.add(slug)
+        return out
+
+    prev_degraded |= _active_degraded(health_store)
     if args.from_logs:
         ingest_from_logs(health_store, args.logs_db)
         save_health(health_store, args.health)
@@ -359,11 +369,7 @@ def main() -> int:
         atomic_write_json(out_path, new_payload)
 
     if args.notify:
-        curr_degraded = {
-            str(m.get("slug") or "")
-            for m in merged
-            if "[!" in str(m.get("display_name") or "")
-        }
+        curr_degraded = _active_degraded(health_store)
         newly_down = sorted(curr_degraded - prev_degraded)
         newly_up = sorted(prev_degraded - curr_degraded)
         if newly_down or newly_up:

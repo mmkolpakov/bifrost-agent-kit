@@ -204,7 +204,7 @@ def ingest_from_logs(
     # Aggregate consecutive trailing outcomes per slug within the lookback window.
     by_slug: dict[str, list[tuple[str, str]]] = {}
     for prov, model, status, err_det, _ts in rows:
-        slug = f"{prov}/{model}" if prov and "/" not in model else model
+        slug = model if (not prov or model.startswith(f"{prov}/")) else f"{prov}/{model}"
         by_slug.setdefault(slug, []).append((status, err_det))
 
     updated = 0

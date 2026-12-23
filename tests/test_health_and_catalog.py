@@ -85,6 +85,24 @@ class TestAdaptiveHealth(unittest.TestCase):
             self.assertEqual(store["entries"]["prov-a/bad-model"]["status"], "degraded")
             self.assertEqual(store["entries"]["prov-a/good-model"]["status"], "ok")
 
+            # Models containing '/' (e.g. org/model) must keep their provider prefix (no cross-provider collision!)
+            con = sqlite3.connect(db)
+            con.execute(
+                "INSERT INTO logs VALUES ('prov-x', 'org/m1', 'responses', 'error', '{\"status_code\":429}', '2026-12-22 02:04:00')"
+            )
+            con.execute(
+                "INSERT INTO logs VALUES ('prov-x', 'org/m1', 'responses', 'error', '{\"status_code\":429}', '2026-12-22 02:05:00')"
+            )
+            con.execute(
+                "INSERT INTO logs VALUES ('prov-y', 'org/m1', 'responses', 'success', '', '2026-12-22 02:06:00')"
+            )
+            con.commit()
+            con.close()
+            store2 = {"schema_version": 1, "entries": {}}
+            bifrost_health.ingest_from_logs(store2, db, lookback_hours=6.0, now_ts=now)
+            self.assertEqual(store2["entries"]["prov-x/org/m1"]["status"], "degraded")
+            self.assertEqual(store2["entries"]["prov-y/org/m1"]["status"], "ok")
+
     def test_rejects_unsupported_future_health_schema(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             hp = os.path.join(tmp, "health.json")
