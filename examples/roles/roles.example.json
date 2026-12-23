@@ -5,25 +5,25 @@
     "scout": {
       "model": "openai-fast/replace-with-fast-triage-model",
       "family": "family-a",
-      "reasoning_effort": "low",
+      "reasoning_effort": "medium",
       "purpose": "External prior-art retrieval (Context7/arXiv/OpenAlex/web with URL/DOI anchors), GROUNDING_PACK extraction (path:line, commands, unknowns), batch triage/screening (<=4 in-flight)"
     },
     "worker": {
       "model": "openai-coding/replace-with-long-horizon-coder",
       "family": "family-b",
-      "reasoning_effort": "medium",
+      "reasoning_effort": "high",
       "purpose": "Iterative multi-file coding and Best-of-N candidate generation behind a deterministic verifier (<=2 in-flight)"
     },
     "critic": {
       "model": "openai-logic/replace-with-reasoning-critic",
       "family": "family-c",
-      "reasoning_effort": "low",
+      "reasoning_effort": "high",
       "purpose": "Evidence-anchored (path:line, PASS|DEFER|FAIL) cross-family logic, contract, edge-case, and whole-artifact coherence review (engineering verdicts only; never scientific GO)"
     },
     "auditor": {
       "model": "openai-sec/replace-with-security-model",
       "family": "family-d",
-      "reasoning_effort": "medium",
+      "reasoning_effort": "high",
       "purpose": "Security, permissions, and shell/infra blast-radius audit"
     },
     "architect": {
