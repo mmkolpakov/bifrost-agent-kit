@@ -591,6 +591,105 @@ class TestMcpRolesAndAnthropicTruncation(unittest.TestCase):
                 self.assertTrue(m_chat.call_args.kwargs["body"].get("stream"))
                 self.assertNotIn("stream_options", m_chat.call_args.kwargs["body"])
 
+    def test_stateful_thread_id_and_anthropic_cache_prefix_breakpoints(self) -> None:
+        mcp_server._THREADS.clear()
+        fake_anth_1 = {
+            "content": [{"type": "text", "text": "Turn 1 answer"}],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 100, "cache_creation_input_tokens": 12000, "cache_read_input_tokens": 0, "output_tokens": 40},
+        }
+        fake_anth_2 = {
+            "content": [{"type": "text", "text": "Turn 2 answer"}],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 80, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 12000, "output_tokens": 35},
+        }
+        # Turn 1: pins static cache_prefix with Anthropic cache_control ephemeral breakpoint
+        with mock.patch.object(mcp_server, "_http_json", return_value=fake_anth_1) as m1:
+            out1 = mcp_server.tool_ask_model({
+                "model": "gw-anthropic/claude-opus-5-6",
+                "system": "Be terse.",
+                "cache_prefix": "BIG STATIC SPEC " * 50,
+                "prompt": "Question 1",
+                "thread_id": "review-1",
+            })
+            b1 = m1.call_args.kwargs["body"]
+            self.assertIsInstance(b1["system"], list)
+            self.assertEqual(b1["system"][-1]["cache_control"], {"type": "ephemeral"})
+            self.assertIn("[thread=review-1 turns=1]", out1)
+            self.assertIn("cache_w=12000", out1)
+
+        # Turn 2: omits cache_prefix -> automatically reuses pinned prefix + prior history + turn cache breakpoint
+        with mock.patch.object(mcp_server, "_http_json", return_value=fake_anth_2) as m2:
+            out2 = mcp_server.tool_ask_model({
+                "model": "gw-anthropic/claude-opus-5-6",
+                "prompt": "Question 2",
+                "thread_id": "review-1",
+            })
+            b2 = m2.call_args.kwargs["body"]
+            self.assertIsInstance(b2["system"], list)
+            self.assertEqual(b2["system"][-1]["text"], "BIG STATIC SPEC " * 50)
+            self.assertEqual(len(b2["messages"]), 3)
+            # Prior assistant turn (index -2) gets ephemeral cache breakpoint
+            self.assertEqual(b2["messages"][-2]["content"][0]["cache_control"], {"type": "ephemeral"})
+            self.assertIn("[thread=review-1 turns=2]", out2)
+            self.assertIn("cache_r=12000 (99%)", out2)
+
+        # Changing cache_prefix on active thread without reset_thread must fail loudly
+        with self.assertRaises(ValueError):
+            mcp_server.tool_ask_model({
+                "model": "gw-anthropic/claude-opus-5-6",
+                "cache_prefix": "DIFFERENT PREFIX",
+                "prompt": "Question 3",
+                "thread_id": "review-1",
+            })
+
+        # reset_thread=True clears prior history and allows a fresh prefix
+        with mock.patch.object(mcp_server, "_http_json", return_value=fake_anth_1) as m3:
+            out3 = mcp_server.tool_ask_model({
+                "model": "gw-anthropic/claude-opus-5-6",
+                "cache_prefix": "FRESH PREFIX",
+                "prompt": "New Q1",
+                "thread_id": "review-1",
+                "reset_thread": True,
+            })
+            self.assertEqual(len(m3.call_args.kwargs["body"]["messages"]), 1)
+            self.assertIn("[thread=review-1 turns=1]", out3)
+
+        # Invalid thread_id rejected
+        with self.assertRaises(ValueError):
+            mcp_server.tool_ask_model({"model": "gw/m", "prompt": "hi", "thread_id": "../bad/id"})
+
+        # OpenAI Responses static-first prefix ordering
+        fake_resp = {"status": "completed", "output_text": "ok", "usage": {"input_tokens": 500, "output_tokens": 10}}
+        with mock.patch.object(mcp_server, "_http_json", return_value=fake_resp) as m4:
+            mcp_server.tool_ask_model({
+                "model": "gw/astra",
+                "system": "SYS",
+                "cache_prefix": "STATIC_PACK",
+                "prompt": "Q",
+            })
+            self.assertEqual(m4.call_args.kwargs["body"]["instructions"], "SYS\n\nSTATIC_PACK")
+
+        # Concurrent calls on the SAME (thread_id, model) must serialize cleanly (zero lost updates)
+        import concurrent.futures as cf
+        import time
+
+        seen_msg_counts: list[int] = []
+
+        def slow_resp(_method, _url, body=None, **_kw):
+            seen_msg_counts.append(len(body["messages"]))
+            time.sleep(0.03)
+            return {"content": [{"type": "text", "text": f"reply-{len(body['messages'])}"}], "stop_reason": "end_turn", "usage": {"input_tokens": 10, "output_tokens": 5}}
+
+        with mock.patch.object(mcp_server, "_http_json", side_effect=slow_resp):
+            with cf.ThreadPoolExecutor(max_workers=2) as pool:
+                f1 = pool.submit(mcp_server.tool_ask_model, {"model": "gw-anthropic/claude-opus-5-6", "thread_id": "race-1", "prompt": "p1"})
+                f2 = pool.submit(mcp_server.tool_ask_model, {"model": "gw-anthropic/claude-opus-5-6", "thread_id": "race-1", "prompt": "p2"})
+                r1, r2 = f1.result(), f2.result()
+        self.assertEqual(sorted(seen_msg_counts), [1, 3])
+        self.assertTrue("turns=2" in r1 or "turns=2" in r2)
+        mcp_server._THREADS.clear()
+
 
 class TestRolesBenchAndObservability(unittest.TestCase):
     def test_static_graders_pass_and_reject(self) -> None:
@@ -698,6 +797,21 @@ class TestRolesBenchAndObservability(unittest.TestCase):
                 "external_calls=2, role_calls=1, role:external=0.5:1",
                 rep,
             )
+
+            # Cold-prefill warning triggers when calls>=10, avg_in>=5000, and cache<50%
+            con2 = sqlite3.connect(db)
+            con2.executemany(
+                "INSERT INTO logs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))",
+                [
+                    ("gw", "big-editor", "success", "stop", 4000.0, 15000, 500, 400, 0.05, "bifrost-mcp/1.5.0 role=editor", "")
+                    for _ in range(10)
+                ],
+            )
+            con2.commit()
+            con2.close()
+            rep2 = roles_bench.format_observability_report(db, days=7, roles_path=rp)
+            self.assertIn("Cold-prefill warning", rep2)
+            self.assertIn("`editor`", rep2)
 
             # Verify MCP tool_bifrost_status parity (inferred roles + top tools)
             with (

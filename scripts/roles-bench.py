@@ -453,6 +453,23 @@ def format_observability_report(logs_db: Path, days: int = 7, roles_path: Path |
             f"> Grounding ratio (logs.db tool_call_names only — excludes host-native search outside Bifrost): "
             f"external_calls={ext_calls}, role_calls={role_tagged_calls}, role:external={ratio_str}"
         )
+
+    cold_warnings: list[str] = []
+    for rname, items in sorted(by_role_tagged.items()):
+        if len(items) < 10:
+            continue
+        pt_sum = sum(int(r[5] or 0) for r in items)
+        ct_sum = sum(int(r[6] or 0) for r in items)
+        avg_in = pt_sum / len(items)
+        cache_pct = (ct_sum / pt_sum * 100.0) if pt_sum > 0 else 0.0
+        if avg_in >= 5000 and cache_pct < 50.0:
+            cold_warnings.append(f"`{rname}` (calls={len(items)}, avg_in={avg_in:.0f}, cache={cache_pct:.0f}%)")
+    if cold_warnings:
+        lines.append("")
+        lines.append(
+            "> Cold-prefill warning (long-context roles with <50% prompt cache hit — pin static context via `cache_prefix` / `thread_id`): "
+            + ", ".join(cold_warnings)
+        )
     return "\n".join(lines)
 
 

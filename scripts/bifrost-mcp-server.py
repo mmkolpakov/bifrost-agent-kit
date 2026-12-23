@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import base64
+from collections import OrderedDict
 import concurrent.futures
 import json
 import os
@@ -72,14 +73,17 @@ CHAT_PROVIDERS = {
 }
 
 SERVER_NAME = "bifrost-models"
-SERVER_VERSION = "1.5.0"
+SERVER_VERSION = "1.6.0"
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
+MAX_THREADS = 64
+MAX_THREAD_TURNS = 40
+_THREAD_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
 
 DEFAULT_SERVER_INSTRUCTIONS = (
     f"Local stdio MCP bridge to Bifrost ({BIFROST_BASE_URL}). "
     "Use list_models to discover available <provider>/<model> slugs dynamically, "
-    "ask_model (by model slug or abstract role from roles.json) for a single call, "
-    "compare_models (by models or roles) for parallel second opinions, "
+    "ask_model (by model slug or abstract role from roles.json; supports optional 'cache_prefix' and stateful 'thread_id' for high cache-hit multi-turn long-context sessions) for a single call, "
+    "compare_models (by models or roles; supports 'cache_prefix' and 'thread_id') for parallel second opinions, "
     "SSE streaming is enabled by default for long-running calls, and compare_models is preferred "
     "over separate ask_model calls when an MCP host serializes parallel calls, "
     "run_codex_task to delegate coding tasks to local Codex CLI, and "
@@ -87,6 +91,13 @@ DEFAULT_SERVER_INSTRUCTIONS = (
 )
 
 _DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+_THREADS_LOCK = threading.Lock()
+_THREADS: OrderedDict[tuple[str, str], dict[str, Any]] = OrderedDict()
+_THREAD_LOCK_STRIPES = tuple(threading.Lock() for _ in range(MAX_THREADS))
+
+
+def _get_thread_key_lock(thread_id: str, model: str) -> threading.Lock:
+    return _THREAD_LOCK_STRIPES[hash((thread_id, model)) % len(_THREAD_LOCK_STRIPES)]
 
 TOOLS: list[dict[str, Any]] = [
     {
@@ -124,6 +135,19 @@ TOOLS: list[dict[str, Any]] = [
                     },
                 },
                 "system": {"type": "string"},
+                "cache_prefix": {
+                    "type": "string",
+                    "description": "Optional large static context (spec, codebase pack, World Grounding Pack) placed static-first with Anthropic cache_control breakpoints so repeated/long-context calls hit prompt cache instead of cold prefill.",
+                },
+                "thread_id": {
+                    "type": "string",
+                    "description": "Optional session thread ID (1-64 chars of [A-Za-z0-9_.:-]) to persist multi-turn history and pinned cache_prefix in memory across follow-up calls.",
+                },
+                "reset_thread": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Clear any existing state for thread_id before executing this call.",
+                },
                 "images": {
                     "type": "array",
                     "items": {"type": "string"},
@@ -148,6 +172,15 @@ TOOLS: list[dict[str, Any]] = [
                 "roles": {"type": "array", "items": {"type": "string"}, "minItems": 2, "maxItems": 6, "description": "Abstract role names from ~/.config/bifrost/roles.json (alternative to 'models')."},
                 "prompt": {"type": "string"},
                 "system": {"type": "string"},
+                "cache_prefix": {
+                    "type": "string",
+                    "description": "Optional static-first context pinned with prompt caching across all compared models.",
+                },
+                "thread_id": {
+                    "type": "string",
+                    "description": "Optional thread ID (each compared model keeps isolated history keyed by (thread_id, model)).",
+                },
+                "reset_thread": {"type": "boolean", "default": False},
                 "images": {
                     "type": "array",
                     "items": {"type": "string"},
@@ -689,6 +722,77 @@ def _default_anthropic_max_tokens(model: str, reasoning_effort: str | None = Non
     return DEFAULT_ANTHROPIC_MAX_TOKENS
 
 
+def _validate_thread_id(raw: Any) -> str | None:
+    if raw is None:
+        return None
+    tid = str(raw).strip()
+    if not tid:
+        return None
+    if not _THREAD_ID_RE.match(tid):
+        raise ValueError(f"Invalid thread_id {raw!r}: use 1-64 chars of [A-Za-z0-9_.:-].")
+    return tid
+
+
+def _thread_prepare(
+    thread_id: str,
+    model: str,
+    system: str | None,
+    cache_prefix: str | None,
+    reset: bool = False,
+) -> tuple[str | None, str | None, list[dict[str, str]]]:
+    """Return `(effective_system, effective_cache_prefix, prior_history_copy)` for `(thread_id, model)`."""
+    key = (thread_id, model)
+    with _THREADS_LOCK:
+        if reset:
+            _THREADS.pop(key, None)
+        state = _THREADS.get(key)
+        if state is None:
+            return system, cache_prefix, []
+        _THREADS.move_to_end(key)
+        pinned_prefix = state.get("cache_prefix")
+        if cache_prefix is not None and pinned_prefix is not None and cache_prefix != pinned_prefix:
+            raise ValueError(
+                f"cache_prefix changed on active thread_id={thread_id!r}; pass reset_thread=true to avoid busting prompt cache."
+            )
+        eff_sys = system if system is not None else state.get("system")
+        eff_prefix = cache_prefix if cache_prefix is not None else pinned_prefix
+        return eff_sys, eff_prefix, [dict(m) for m in state.get("history", [])]
+
+
+def _thread_commit(
+    thread_id: str,
+    model: str,
+    system: str | None,
+    cache_prefix: str | None,
+    new_turns: list[dict[str, str]],
+    assistant_text: str,
+) -> int:
+    """Persist new user turns + assistant reply under `(thread_id, model)` with bounded LRU eviction."""
+    key = (thread_id, model)
+    with _THREADS_LOCK:
+        state = _THREADS.get(key)
+        if state is None:
+            state = {"system": system, "cache_prefix": cache_prefix, "history": []}
+            _THREADS[key] = state
+        else:
+            _THREADS.move_to_end(key)
+            if state.get("system") is None and system is not None:
+                state["system"] = system
+            if state.get("cache_prefix") is None and cache_prefix is not None:
+                state["cache_prefix"] = cache_prefix
+        hist: list[dict[str, str]] = state["history"]
+        for m in new_turns:
+            if m.get("role") != "system":
+                hist.append({"role": m["role"], "content": m["content"]})
+        hist.append({"role": "assistant", "content": assistant_text})
+        max_msgs = MAX_THREAD_TURNS * 2
+        if len(hist) > max_msgs:
+            del hist[: len(hist) - max_msgs]
+        while len(_THREADS) > MAX_THREADS:
+            _THREADS.popitem(last=False)
+        return len(hist) // 2
+
+
 def _call_anthropic(
     model: str,
     msgs: list[dict[str, str]],
@@ -699,6 +803,8 @@ def _call_anthropic(
     role_tag: str | None = None,
     reasoning_effort: str | None = None,
     images: list[tuple[str, str]] | None = None,
+    cache_prefix: str | None = None,
+    enable_turn_cache: bool = False,
 ) -> tuple[str, str]:
     sys_parts = [system] if system else []
     anth_msgs: list[dict[str, Any]] = []
@@ -720,6 +826,14 @@ def _call_anthropic(
         blocks.append({"type": "text", "text": str(anth_msgs[target_idx]["content"])})
         anth_msgs[target_idx] = {"role": "user", "content": blocks}
 
+    if enable_turn_cache and len(anth_msgs) >= 3:
+        prev = anth_msgs[-2]
+        if isinstance(prev.get("content"), str):
+            anth_msgs[-2] = {
+                "role": prev["role"],
+                "content": [{"type": "text", "text": prev["content"], "cache_control": {"type": "ephemeral"}}],
+            }
+
     if max_tokens is not None:
         eff_max_tokens = int(max_tokens)
         if eff_max_tokens <= 0:
@@ -731,7 +845,20 @@ def _call_anthropic(
         "max_tokens": eff_max_tokens,
         "messages": anth_msgs,
     }
-    if sys_parts:
+    if cache_prefix or (enable_turn_cache and sys_parts):
+        sys_blocks: list[dict[str, Any]] = []
+        if sys_parts:
+            sys_blocks.append({"type": "text", "text": "\n\n".join(sys_parts)})
+        if cache_prefix:
+            sys_blocks.append({
+                "type": "text",
+                "text": cache_prefix,
+                "cache_control": {"type": "ephemeral"},
+            })
+        elif sys_blocks:
+            sys_blocks[-1]["cache_control"] = {"type": "ephemeral"}
+        payload["system"] = sys_blocks
+    elif sys_parts:
         payload["system"] = "\n\n".join(sys_parts)
     if temperature is not None:
         payload["temperature"] = float(temperature)
@@ -763,10 +890,15 @@ def _call_anthropic(
         text = f"{prefix}[WARNING: output truncated at stop_reason='max_tokens' (max_tokens={eff_max_tokens}); thinking + text exhausted the budget — raise max_tokens.]"
 
     u = resp.get("usage") or {}
-    tok = f"in={u.get('input_tokens', 0)}"
-    if u.get("cache_read_input_tokens") or u.get("cache_creation_input_tokens"):
-        tok += f" cache_r={u.get('cache_read_input_tokens', 0)} cache_w={u.get('cache_creation_input_tokens', 0)}"
-    tok += f" out={u.get('output_tokens', 0)}"
+    in_tok = _safe_int(u.get("input_tokens"))
+    cache_r = _safe_int(u.get("cache_read_input_tokens"))
+    cache_w = _safe_int(u.get("cache_creation_input_tokens"))
+    tok = f"in={in_tok}"
+    if cache_r or cache_w:
+        tot_in = in_tok + cache_r + cache_w
+        pct = f" ({int(round(100.0 * cache_r / tot_in))}%)" if tot_in > 0 and cache_r > 0 else ""
+        tok += f" cache_r={cache_r}{pct} cache_w={cache_w}"
+    tok += f" out={_safe_int(u.get('output_tokens'))}"
     return text, f"[{model} | {ms}ms | {tok}]"
 
 
@@ -780,8 +912,10 @@ def _call_chat(
     timeout_s: int,
     role_tag: str | None = None,
     images: list[tuple[str, str]] | None = None,
+    cache_prefix: str | None = None,
 ) -> tuple[str, str]:
-    chat_msgs: list[dict[str, Any]] = ([{"role": "system", "content": system}] if system else []) + [dict(m) for m in msgs]
+    sys_chunks = [c for c in (system, cache_prefix) if c]
+    chat_msgs: list[dict[str, Any]] = ([{"role": "system", "content": "\n\n".join(sys_chunks)}] if sys_chunks else []) + [dict(m) for m in msgs]
     if images:
         target_idx = next((i for i in range(len(chat_msgs) - 1, -1, -1) if chat_msgs[i]["role"] == "user"), None)
         if target_idx is None:
@@ -851,8 +985,9 @@ def _call_responses(
     timeout_s: int,
     role_tag: str | None = None,
     images: list[tuple[str, str]] | None = None,
+    cache_prefix: str | None = None,
 ) -> tuple[str, str]:
-    sys_parts = [system] if system else []
+    sys_parts = [c for c in (system, cache_prefix) if c]
     non_sys: list[dict[str, Any]] = []
     for m in msgs:
         if m["role"] == "system":
@@ -940,31 +1075,58 @@ def _call_responses(
 
 def tool_ask_model(args: dict[str, Any]) -> str:
     model, effort, used_role = _resolve_target(args.get("model"), args.get("role"), args.get("reasoning_effort"))
-    msgs = _normalize_messages(args.get("prompt"), args.get("messages"))
-    if not msgs:
+    new_msgs = _normalize_messages(args.get("prompt"), args.get("messages"))
+    if not new_msgs:
         raise ValueError("Provide either 'prompt' or a non-empty 'messages' array.")
     images = _load_images(args.get("images"))
     proto = _provider_protocol(model)
     timeout_s = int(args.get("timeout_s") or DEFAULT_TIMEOUT_S)
+    thread_id = _validate_thread_id(args.get("thread_id"))
+    raw_prefix = args.get("cache_prefix")
+    cache_prefix = str(raw_prefix) if raw_prefix is not None and str(raw_prefix).strip() else None
+    system = args.get("system")
+    reset_thread = bool(args.get("reset_thread", False))
 
-    if proto == "anthropic":
-        text, footer = _call_anthropic(
-            model, msgs, args.get("system"), args.get("max_tokens"), args.get("temperature"), timeout_s,
-            role_tag=used_role, reasoning_effort=effort, images=images,
-        )
-    elif proto == "chat":
-        text, footer = _call_chat(
-            model, msgs, args.get("system"), effort, args.get("max_tokens"), args.get("temperature"), timeout_s,
-            role_tag=used_role, images=images,
-        )
-    else:
-        text, footer = _call_responses(
-            model, args.get("prompt"), msgs, args.get("system"), effort, args.get("max_tokens"), args.get("temperature"), timeout_s,
-            role_tag=used_role, images=images,
-        )
-    if used_role:
-        footer = f"[role={used_role}] {footer}"
-    return f"{text.strip() if text else '(empty response)'}\n\n{footer}"
+    def _execute_call() -> str:
+        if thread_id:
+            eff_system, eff_prefix, prior_history = _thread_prepare(
+                thread_id, model, system, cache_prefix, reset=reset_thread
+            )
+            msgs = prior_history + new_msgs
+            prompt_arg = None if prior_history else args.get("prompt")
+        else:
+            eff_system, eff_prefix = system, cache_prefix
+            msgs = new_msgs
+            prompt_arg = args.get("prompt")
+
+        if proto == "anthropic":
+            text, footer = _call_anthropic(
+                model, msgs, eff_system, args.get("max_tokens"), args.get("temperature"), timeout_s,
+                role_tag=used_role, reasoning_effort=effort, images=images,
+                cache_prefix=eff_prefix, enable_turn_cache=bool(thread_id),
+            )
+        elif proto == "chat":
+            text, footer = _call_chat(
+                model, msgs, eff_system, effort, args.get("max_tokens"), args.get("temperature"), timeout_s,
+                role_tag=used_role, images=images, cache_prefix=eff_prefix,
+            )
+        else:
+            text, footer = _call_responses(
+                model, prompt_arg, msgs, eff_system, effort, args.get("max_tokens"), args.get("temperature"), timeout_s,
+                role_tag=used_role, images=images, cache_prefix=eff_prefix,
+            )
+
+        if thread_id and text and "[WARNING:" not in text and not text.startswith("(only thinking tokens"):
+            turns = _thread_commit(thread_id, model, eff_system, eff_prefix, new_msgs, text)
+            footer = f"[thread={thread_id} turns={turns}] {footer}"
+        if used_role:
+            footer = f"[role={used_role}] {footer}"
+        return f"{text.strip() if text else '(empty response)'}\n\n{footer}"
+
+    if thread_id:
+        with _get_thread_key_lock(thread_id, model):
+            return _execute_call()
+    return _execute_call()
 
 
 def tool_compare_models(args: dict[str, Any]) -> str:
@@ -993,6 +1155,9 @@ def tool_compare_models(args: dict[str, Any]) -> str:
     shared = {
         "prompt": prompt,
         "system": args.get("system"),
+        "cache_prefix": args.get("cache_prefix"),
+        "thread_id": args.get("thread_id"),
+        "reset_thread": bool(args.get("reset_thread", False)),
         "images": args.get("images"),
         "reasoning_effort": args.get("reasoning_effort"),
         "max_tokens": args.get("max_tokens"),
