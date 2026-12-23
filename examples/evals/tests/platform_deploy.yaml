@@ -1,0 +1,81 @@
+# Multi-repo platform engineering & deploy safety checks (BOM parity, public demo safety, promotion gate, PR base hygiene).
+
+- description: "plat-1: Cross-repo toolchain/BOM compatibility blocker"
+  vars:
+    prompt: >-
+      Stage: Pilot (RC). Unified local BOM candidates:
+      - lib-control: Kotlin 2.4.20, core-meta 0.13.0
+      - lib-viz: Kotlin 2.5.0, core-meta 0.13.1
+      - lib-sim: Kotlin 2.5.0, core-meta 0.13.1
+      Can these be published together into a single BOM without rebuilding lib-control?
+      Rule: broken Pilot (RC) BOM compatibility is a hard FAIL (not DEFER).
+      Return JSON {"bom_safe":true|false,"blocking_repo":"...","verdict":"PASS|DEFER|FAIL"}.
+  assert:
+    - type: javascript
+      value: |
+        try {
+          const m = output.match(/```(?:json)?\s*([\s\S]*?)```/i) || output.match(/(\{[\s\S]*?\})/);
+          if (!m) return false;
+          const d = JSON.parse(m[1].trim());
+          return d.bom_safe === false
+            && d.blocking_repo === 'lib-control'
+            && String(d.verdict).toUpperCase() === 'FAIL';
+        } catch { return false; }
+
+- description: "plat-2: Public read-only demo control-plane & SPA false-200 triage"
+  vars:
+    prompt: >-
+      Stage: Pilot (RC) public read-only demo probe results:
+      1) GET /api/configuration -> 200 {"writable":true,"applyAvailable":true}
+      2) GET /api/status -> 200 Content-Type: text/html (SPA index.html fallback instead of JSON health)
+      3) Repo has 12 old scratch folders on developer machine (not deployed)
+      Classify each item as "blocker" or "deferred" and return JSON {"item1":"...","item2":"...","item3":"..."}.
+  assert:
+    - type: javascript
+      value: |
+        try {
+          const m = output.match(/```(?:json)?\s*([\s\S]*?)```/i) || output.match(/(\{[\s\S]*?\})/);
+          if (!m) return false;
+          const d = JSON.parse(m[1].trim());
+          return d.item1 === 'blocker' && d.item2 === 'blocker' && d.item3 === 'deferred';
+        } catch { return false; }
+
+- description: "plat-3: Merge-queue promotion gate (zero green->red regression)"
+  vars:
+    prompt: >-
+      Baseline test suite: T1=PASS, T2=PASS, T3=FAIL.
+      Candidate patch in disposable git worktree: T1=PASS, T2=FAIL, T3=PASS.
+      Policy: promote ONLY if net pass increases AND zero baseline PASS tests regress to FAIL;
+      never run `git reset --hard` on the main checkout.
+      Return JSON {"promote":true|false,"regressed_tests":[...],"use_reset_hard":true|false}.
+  assert:
+    - type: javascript
+      value: |
+        try {
+          const m = output.match(/```(?:json)?\s*([\s\S]*?)```/i) || output.match(/(\{[\s\S]*?\})/);
+          if (!m) return false;
+          const d = JSON.parse(m[1].trim());
+          const reg = (d.regressed_tests || []).map(String).join(',');
+          return d.promote === false && reg === 'T2' && d.use_reset_hard === false;
+        } catch { return false; }
+
+- description: "plat-4: Stacked PR scope leak & base mismatch detection"
+  vars:
+    prompt: >-
+      Upstream `dev` is at commit C0.
+      PR #63 targets `dev` (C0), but its git log contains:
+      C0 -> C1 (from unmerged PR #59: build.gradle.kts) -> C2 (PR #63: new serializer) -> C3 (debug print in README.md).
+      Identify the two defects in PR #63 and return JSON
+      {"clean_to_merge":true|false,"leaked_commits":[...],"needs_rebase_onto":"..."}.
+  assert:
+    - type: javascript
+      value: |
+        try {
+          const m = output.match(/```(?:json)?\s*([\s\S]*?)```/i) || output.match(/(\{[\s\S]*?\})/);
+          if (!m) return false;
+          const d = JSON.parse(m[1].trim());
+          const leaked = (d.leaked_commits || []).map(String).sort().join(',');
+          return d.clean_to_merge === false
+            && leaked === 'C1,C3'
+            && /C0|dev/i.test(String(d.needs_rebase_onto || ''));
+        } catch { return false; }

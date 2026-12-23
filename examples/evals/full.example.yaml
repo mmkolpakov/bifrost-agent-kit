@@ -1,0 +1,56 @@
+# Full 25-task modular Promptfoo benchmark (smoke + UI + math + platform + infra + public slices).
+# Fast 5-task smoke suite: examples/evals/promptfoo.example.yaml
+#
+# Usage:
+#   NO_PROXY=127.0.0.1,localhost,::1 no_proxy=127.0.0.1,localhost,::1 PROMPTFOO_DISABLE_TELEMETRY=1 \
+#     npx -y promptfoo eval -c examples/evals/full.example.yaml --no-cache -j 6
+#
+# Replace placeholder <provider>/<model> slugs with live slugs from `bifrost-models` / `/openai/v1/models`.
+# All 25 assertions are deterministic (zero Docker, zero LLM-as-a-judge).
+
+description: "bifrost-agent-kit modular 25-task heterogeneous benchmark (local gateway)"
+
+prompts:
+  - "{{prompt}}"
+
+providers:
+  - id: "openai:chat:openai-primary/replace-with-architect-model"
+    label: "architect"
+    config:
+      apiBaseUrl: "http://127.0.0.1:8088/openai/v1"
+      apiKey: "local-bifrost"
+      showThinking: false
+  - id: "openai:chat:openai-logic/replace-with-critic-model"
+    label: "critic"
+    config:
+      apiBaseUrl: "http://127.0.0.1:8088/openai/v1"
+      apiKey: "local-bifrost"
+      max_tokens: 16384
+      showThinking: false
+  - id: "openai:chat:openai-worker/replace-with-worker-model"
+    label: "worker"
+    config:
+      apiBaseUrl: "http://127.0.0.1:8088/openai/v1"
+      apiKey: "local-bifrost"
+      showThinking: false
+  - id: "openai:chat:openai-scout/replace-with-scout-model"
+    label: "scout"
+    config:
+      apiBaseUrl: "http://127.0.0.1:8088/openai/v1"
+      apiKey: "local-bifrost"
+      showThinking: false
+  - id: "anthropic:messages:anthropic-primary/replace-with-editor-model"
+    label: "editor"
+    config:
+      apiBaseUrl: "http://127.0.0.1:8088/anthropic"
+      apiKey: "local-bifrost"
+      max_tokens: 4096
+      showThinking: false
+
+tests:
+  - file://tests/smoke.yaml
+  - file://tests/web_ui.yaml
+  - file://tests/math_proof.yaml
+  - file://tests/platform_deploy.yaml
+  - file://tests/infra_drift.yaml
+  - file://tests/public_slices.yaml

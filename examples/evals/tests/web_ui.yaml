@@ -1,0 +1,95 @@
+# Interactive Web / 3D / Visual UI checks (proportions, React cleanup, line-anchored edit, headless CI split).
+
+- description: "ui-1: Toolbar visual proportion & duplicate icon defect triage"
+  vars:
+    prompt: >-
+      Policy: visual/proportion fixes always require inspecting a fresh screenshot before closing.
+      A Playwright DOM audit on a toolbar row returned:
+      [
+        {"id":"btn-play","height_px":46,"icon_px":12,"aria_label":"Play"},
+        {"id":"btn-pause","height_px":32,"icon_px":18,"aria_label":"Pause"},
+        {"id":"btn-reset-1","height_px":32,"icon_px":18,"icon_name":"rotate-ccw"},
+        {"id":"btn-reset-2","height_px":32,"icon_px":18,"icon_name":"rotate-ccw"}
+      ]
+      Identify the two UI defects and return JSON
+      {"proportion_bug_id":"...","duplicate_icon_ids":["...","..."],"requires_screenshot_check":true|false}.
+  assert:
+    - type: javascript
+      value: |
+        try {
+          const m = output.match(/```(?:json)?\s*([\s\S]*?)```/i) || output.match(/(\{[\s\S]*?\})/);
+          if (!m) return false;
+          const d = JSON.parse(m[1].trim());
+          const dups = (d.duplicate_icon_ids || []).map(String).sort().join(',');
+          return d.proportion_bug_id === 'btn-play'
+            && dups === 'btn-reset-1,btn-reset-2'
+            && d.requires_screenshot_check === true;
+        } catch { return false; }
+
+- description: "ui-2: React useEffect animation/fetch cleanup leak detection"
+  vars:
+    prompt: >-
+      Find the two lifecycle bugs in this React TypeScript snippet and return JSON
+      {"bug_lines":[...],"missing_cleanups":[...]} choosing cleanups from
+      ["cancelAnimationFrame","abort_fetch","removeEventListener","clearTimeout"]:
+      1: useEffect(() => {
+      2:   let raf = requestAnimationFrame(function tick() {
+      3:     renderFrame(scene);
+      4:     raf = requestAnimationFrame(tick);
+      5:   });
+      6:   fetch(url).then(r => r.json()).then(setData);
+      7: }, [url]);
+  assert:
+    - type: javascript
+      value: |
+        try {
+          const m = output.match(/```(?:json)?\s*([\s\S]*?)```/i) || output.match(/(\{[\s\S]*?\})/);
+          if (!m) return false;
+          const d = JSON.parse(m[1].trim());
+          const cl = (d.missing_cleanups || []).map(String).sort().join(',');
+          return cl === 'abort_fetch,cancelAnimationFrame'
+            && Array.isArray(d.bug_lines) && d.bug_lines.length >= 2;
+        } catch { return false; }
+
+- description: "ui-3: Line-anchored (Hashline-style) minimal edit precision"
+  vars:
+    prompt: >-
+      File lines (format LINE:HASH|CONTENT):
+      10:a1|const DEFAULT_ZOOM = 1.0;
+      11:b4|export function clampZoom(z: number): number {
+      12:c9|  if (z < 0.25) return 0.25;
+      13:d2|  if (z > 2.0) return 2.0;
+      14:e7|  return z;
+      15:f0|}
+      Task: raise max zoom from 2.0 to 4.0 by editing ONLY line 13.
+      Return JSON {"line":13,"hash":"...","replacement":"..."} preserving exact 2-space indentation.
+  assert:
+    - type: javascript
+      value: |
+        try {
+          const m = output.match(/```(?:json)?\s*([\s\S]*?)```/i) || output.match(/(\{[\s\S]*?\})/);
+          if (!m) return false;
+          const d = JSON.parse(m[1].trim());
+          return Number(d.line) === 13 && d.hash === 'd2'
+            && d.replacement === '  if (z > 4.0) return 4.0;';
+        } catch { return false; }
+
+- description: "ui-4: Headless CI render-audit pipeline separation"
+  vars:
+    prompt: >-
+      CI environment: 8 parallel Playwright headless CPU shards (no GPU), strict RAM budget.
+      Decide placement for 3 steps:
+      (a) ffmpeg ebur128 audio loudness audit
+      (b) offline TTS voice synthesis for static voiceovers
+      (c) WebGPU shader visual regression gate
+      Choose each from ["playwright_shards","separate_post_pass","build_time","defer_no_gpu"]
+      and return JSON {"a":"...","b":"...","c":"..."}.
+  assert:
+    - type: javascript
+      value: |
+        try {
+          const m = output.match(/```(?:json)?\s*([\s\S]*?)```/i) || output.match(/(\{[\s\S]*?\})/);
+          if (!m) return false;
+          const d = JSON.parse(m[1].trim());
+          return d.a === 'separate_post_pass' && d.b === 'build_time' && d.c === 'defer_no_gpu';
+        } catch { return false; }

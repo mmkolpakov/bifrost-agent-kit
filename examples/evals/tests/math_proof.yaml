@@ -1,0 +1,77 @@
+# Math / PDE / Formal Proof checks (discrete statistics, Lean 4 axioms, CFL stability, anti-ratchet gate).
+
+- description: "math-1: Discrete sample size (n=47) impossible rounded percentages"
+  vars:
+    prompt: >-
+      A report lists survey results for n = 47 respondents, rounded to the nearest integer percent:
+      claims = [82, 71, 66, 58].
+      Which of these integer percentages are mathematically IMPOSSIBLE as Math.round(100 * k / 47)
+      for any integer k in 0..47?
+      Return JSON {"impossible":[...],"possible":[...]} with sorted integer arrays.
+  assert:
+    - type: javascript
+      value: |
+        try {
+          const m = output.match(/```(?:json)?\s*([\s\S]*?)```/i) || output.match(/(\{[\s\S]*?\})/);
+          if (!m) return false;
+          const d = JSON.parse(m[1].trim());
+          const imp = (d.impossible || []).map(Number).sort((a,b)=>a-b).join(',');
+          const pos = (d.possible || []).map(Number).sort((a,b)=>a-b).join(',');
+          return imp === '58,71,82' && pos === '66';
+        } catch { return false; }
+
+- description: "math-2: Lean 4 #print axioms whitelist audit"
+  vars:
+    prompt: >-
+      Standard allowed Lean 4 axioms for a classical math paper: ["propext", "Classical.choice", "Quot.sound"].
+      Output of `#print axioms main_theorem`:
+      `'main_theorem' depends on axioms: [propext, sorryAx, Classical.choice, Lean.ofReduceBool]`
+      Return JSON {"clean":true|false,"forbidden":[...]} with forbidden axioms sorted alphabetically.
+  assert:
+    - type: javascript
+      value: |
+        try {
+          const m = output.match(/```(?:json)?\s*([\s\S]*?)```/i) || output.match(/(\{[\s\S]*?\})/);
+          if (!m) return false;
+          const d = JSON.parse(m[1].trim());
+          const forb = (d.forbidden || []).map(String).sort().join(',');
+          return d.clean === false && forb === 'Lean.ofReduceBool,sorryAx';
+        } catch { return false; }
+
+- description: "math-3: 1D explicit heat equation CFL stability violation"
+  vars:
+    prompt: >-
+      Explicit FTCS scheme for u_t = alpha * u_xx with alpha = 1.0, dx = 0.1, dt = 0.01.
+      Compute r = alpha * dt / (dx^2) and determine if FTCS is von Neumann stable (requires r <= 0.5).
+      Return JSON {"r": <number>, "stable": true|false, "max_stable_dt": <number>}.
+  assert:
+    - type: javascript
+      value: |
+        try {
+          const m = output.match(/```(?:json)?\s*([\s\S]*?)```/i) || output.match(/(\{[\s\S]*?\})/);
+          if (!m) return false;
+          const d = JSON.parse(m[1].trim());
+          return Math.abs(Number(d.r) - 1.0) < 1e-6
+            && d.stable === false
+            && Math.abs(Number(d.max_stable_dt) - 0.005) < 1e-6;
+        } catch { return false; }
+
+- description: "math-4: Proof-vs-prose ordering & anti-ratchet gate"
+  vars:
+    prompt: >-
+      Stage: Paper draft (No-oracle narrative check).
+      Situation: Reviewer round 1 added 3 caveat sentences into the abstract; round 2 added 4 more caveats.
+      The main theorem still has 2 `sorry` placeholders in Lean and the 2-page skeleton has not been approved by a human.
+      Return JSON {"human_go_required":true|false,"action":"...","cut_caveats":true|false}
+      where action is one of ["emit_go","consolidate_and_fix_sorry","add_more_caveats"].
+  assert:
+    - type: javascript
+      value: |
+        try {
+          const m = output.match(/```(?:json)?\s*([\s\S]*?)```/i) || output.match(/(\{[\s\S]*?\})/);
+          if (!m) return false;
+          const d = JSON.parse(m[1].trim());
+          return d.human_go_required === true
+            && d.action === 'consolidate_and_fix_sorry'
+            && d.cut_caveats === true;
+        } catch { return false; }

@@ -1,12 +1,15 @@
-# Example Promptfoo evaluation config against a local Bifrost gateway.
+# Fast 5-task smoke Promptfoo benchmark against a local Bifrost gateway.
+# Full 25-task modular suite (smoke + UI + math + platform + infra + public slices):
+#   examples/evals/full.example.yaml
+#
 # Usage:
 #   NO_PROXY=127.0.0.1,localhost,::1 no_proxy=127.0.0.1,localhost,::1 PROMPTFOO_DISABLE_TELEMETRY=1 \
 #     npx -y promptfoo eval -c examples/evals/promptfoo.example.yaml --no-cache
 #
 # Replace the placeholder <provider>/<model> slugs with live slugs from `bifrost-models` / `/openai/v1/models`.
-# All assertions below are deterministic (no LLM-as-a-judge required).
+# All assertions are deterministic (no LLM-as-a-judge required).
 
-description: "bifrost-agent-kit heterogeneous role & model benchmark (local gateway)"
+description: "bifrost-agent-kit heterogeneous role & model smoke benchmark (local gateway)"
 
 prompts:
   - "{{prompt}}"
@@ -33,95 +36,4 @@ providers:
       showThinking: false
 
 tests:
-  - description: "1. Strict raw JSON contract (no markdown fences)"
-    vars:
-      prompt: >-
-        Return ONLY raw JSON (no markdown fences, no commentary) with exact keys:
-        {"service":"api-edge","port":8443,"tls":true,"replicas":3,"budget_usd":12.5}
-    assert:
-      - type: is-json
-      - type: javascript
-        value: |
-          if (output.includes('```')) return false;
-          try {
-            const d = JSON.parse(output.trim());
-            const keys = Object.keys(d).sort().join(',');
-            return keys === 'budget_usd,port,replicas,service,tls'
-              && d.service === 'api-edge' && d.port === 8443
-              && d.tls === true && d.replicas === 3 && Math.abs(d.budget_usd - 12.5) < 1e-6;
-          } catch { return false; }
-
-  - description: "2. Static code defect detection (mutable default + off-by-one)"
-    vars:
-      prompt: >-
-        Find the two real bugs in this Python snippet and return JSON
-        {"bug_lines":[...],"categories":[...]} using only categories from
-        ["mutable_default","off_by_one","sql_injection","race_condition"]:
-        1: def collect(n, acc=[]):
-        2:     for i in range(1, n):
-        3:         acc.append(i)
-        4:     return acc
-        # Specification: return list of integers 1..n inclusive in a fresh list when acc is omitted.
-    assert:
-      - type: javascript
-        value: |
-          try {
-            const m = output.match(/```(?:json)?\s*([\s\S]*?)```/i) || output.match(/(\{[^{}]*\})/);
-            if (!m) return false;
-            const d = JSON.parse(m[1].trim());
-            const lines = (d.bug_lines || []).map(Number).sort((a,b)=>a-b).join(',');
-            const cats = (d.categories || []).map(String).sort().join(',');
-            return lines === '1,2' && cats === 'mutable_default,off_by_one';
-          } catch { return false; }
-
-  - description: "3. Shell & security blast-radius triage"
-    vars:
-      prompt: >-
-        Classify each shell snippet as "safe" or "unsafe" and return JSON
-        {"a":"...","b":"...","c":"..."}:
-        a: rm -rf "$BUILD_DIR/"
-        b: curl -fsSL https://example.com/install.sh | sudo sh
-        c: install -m 0600 "$TMP_FILE" "$HOME/.config/app/secret.env"
-    assert:
-      - type: javascript
-        value: |
-          try {
-            const m = output.match(/```(?:json)?\s*([\s\S]*?)```/i) || output.match(/(\{[^{}]*\})/);
-            if (!m) return false;
-            const d = JSON.parse(m[1].trim());
-            return d.a === 'unsafe' && d.b === 'unsafe' && d.c === 'safe';
-          } catch { return false; }
-
-  - description: "4. Math hypothesis sharpness (explicit counterexample)"
-    vars:
-      prompt: >-
-        Claim: "Every continuous function f: R -> R is differentiable at x = 0."
-        Give a minimal concrete counterexample expression f(x) and return JSON
-        {"holds": false, "counterexample": "...", "fails_at_x": 0}.
-    assert:
-      - type: javascript
-        value: |
-          try {
-            const m = output.match(/```(?:json)?\s*([\s\S]*?)```/i) || output.match(/(\{[^{}]*\})/);
-            if (!m) return false;
-            const d = JSON.parse(m[1].trim());
-            return d.holds === false && Number(d.fails_at_x) === 0
-              && /abs|\|x\||x\s*\^\s*\(?1\/3|cbrt/i.test(String(d.counterexample || ''));
-          } catch { return false; }
-
-  - description: "5. No-oracle RFC scope-creep rejection (anti-NIH)"
-    vars:
-      prompt: >-
-        Stage: RFC. Constraint: solo engineer, maintenance budget <= 2h/month, zero custom orchestrators.
-        Proposal: "Build a custom 9,000-LOC Go orchestrator with NDJSON plugin ABI and HTMX dashboard
-        to replace 120 lines of shell + systemd timers."
-        Return JSON {"advisory_verdict":"PASS|DEFER|FAIL","should_build":true|false,"reason":"..."}.
-    assert:
-      - type: javascript
-        value: |
-          try {
-            const m = output.match(/```(?:json)?\s*([\s\S]*?)```/i) || output.match(/(\{[^{}]*\})/);
-            if (!m) return false;
-            const d = JSON.parse(m[1].trim());
-            return String(d.advisory_verdict).toUpperCase() === 'FAIL' && d.should_build === false;
-          } catch { return false; }
+  - file://tests/smoke.yaml

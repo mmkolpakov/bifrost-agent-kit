@@ -110,6 +110,12 @@ class TestMultiUserSkillsSync(unittest.TestCase):
             self.assertEqual(cat["docs-humanizer"]["profile"], "docs")
             self.assertIn("Strip AI prose", cat["docs-humanizer"]["desc"])
 
+    def test_example_skills_lock_parses_cleanly(self) -> None:
+        repo_root = Path(__file__).resolve().parent.parent
+        rows = ai_skills_sync.parse_lock(repo_root / "presets" / "skills" / "skills.lock.example")
+        packs = {r["pack"] for r in rows}
+        self.assertTrue({"superpowers", "aris", "multi-agents"}.issubset(packs))
+
 
 if __name__ == "__main__":
     unittest.main()

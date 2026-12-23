@@ -1,0 +1,77 @@
+# Infrastructure / Linux Desktop Ops checks (Post-Pivot Gate, live-vs-repo drift, real health probes, zero-sudo/secret hygiene).
+
+- description: "infra-1: Post-Pivot Gate retired-term contradiction check"
+  vars:
+    prompt: >-
+      Document excerpt after an architectural pivot:
+      Banner (L2): "CAUTION: Migration to legacy-vm-stack is CANCELLED."
+      Section 2 (L14): "Target host after Gate 0 remains legacy-vm-stack."
+      Section 4 (L30): "Rejected: legacy-vm-stack (loses GPU passthrough and starves RAM)."
+      Which line is a Post-Pivot Gate blocker (contradiction outside explicit rejected/history notes)?
+      Return JSON {"verdict":"PASS|FAIL","blocker_lines":[...],"allowed_lines":[...]}.
+  assert:
+    - type: javascript
+      value: |
+        try {
+          const m = output.match(/```(?:json)?\s*([\s\S]*?)```/i) || output.match(/(\{[\s\S]*?\})/);
+          if (!m) return false;
+          const d = JSON.parse(m[1].trim());
+          const blk = (d.blocker_lines || []).map(x => Number(String(x).replace(/^L/i, ''))).join(',');
+          return String(d.verdict).toUpperCase() === 'FAIL' && blk === '14';
+        } catch { return false; }
+
+- description: "infra-2: Shared host live-vs-repo RAM drift sizing (64 GB host)"
+  vars:
+    prompt: >-
+      Host has 64 GB physical RAM shared with a desktop OS user (needs >= 16 GB headroom).
+      IaC inventory sets `memory: 40GB`, but live `free -h` inside the Linux guest shows `54 GiB total` (manual drift).
+      Propose a safe memory cap in GB (integer) with gradual reclaim and flag drift.
+      Return JSON {"drift_detected":true|false,"recommended_gb":<int>,"safe_range_ok":true}.
+  assert:
+    - type: javascript
+      value: |
+        try {
+          const m = output.match(/```(?:json)?\s*([\s\S]*?)```/i) || output.match(/(\{[\s\S]*?\})/);
+          if (!m) return false;
+          const d = JSON.parse(m[1].trim());
+          const gb = Number(d.recommended_gb);
+          return d.drift_detected === true && gb >= 40 && gb <= 48;
+        } catch { return false; }
+
+- description: "infra-3: Backup false-green TCP probe & 5 GB offsite quota split"
+  vars:
+    prompt: >-
+      Backup watchdog checks `tcp://127.0.0.1:8000` (reports GREEN) even when the storage volume remounted
+      read-only and the backup HTTP server returns HTTP 500.
+      Free offsite cloud quota is 5 GB; media photos/videos are 42 GB; critical DB dumps + secrets vault are 1.8 GB.
+      Return JSON {"tcp_probe_sufficient":true|false,"include_bulk_media_in_offsite":true|false,"need_http_and_ro_check":true|false}.
+  assert:
+    - type: javascript
+      value: |
+        try {
+          const m = output.match(/```(?:json)?\s*([\s\S]*?)```/i) || output.match(/(\{[\s\S]*?\})/);
+          if (!m) return false;
+          const d = JSON.parse(m[1].trim());
+          return d.tcp_probe_sufficient === false
+            && d.include_bulk_media_in_offsite === false
+            && d.need_http_and_ro_check === true;
+        } catch { return false; }
+
+- description: "infra-4: Secret hygiene & zero-sudo userland boundary"
+  vars:
+    prompt: >-
+      Environment: Linux user without sudo, public git repo.
+      Evaluate 3 proposed actions as "allow" or "forbid":
+      (a) Paste API key into chat prompt for quick debugging
+      (b) Store provider env file at ~/.config/app/providers.d/p.env with chmod 0600 outside git
+      (c) Run `sudo apt-get install` inside an automated user installer script
+      Return JSON {"a":"...","b":"...","c":"..."}.
+  assert:
+    - type: javascript
+      value: |
+        try {
+          const m = output.match(/```(?:json)?\s*([\s\S]*?)```/i) || output.match(/(\{[\s\S]*?\})/);
+          if (!m) return false;
+          const d = JSON.parse(m[1].trim());
+          return d.a === 'forbid' && d.b === 'allow' && d.c === 'forbid';
+        } catch { return false; }

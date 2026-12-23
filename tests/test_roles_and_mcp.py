@@ -539,11 +539,31 @@ class TestRolesBenchAndObservability(unittest.TestCase):
             self.assertIn("- codegraph_explore: calls=1", status)
 
     def test_example_configs_have_no_secrets_and_expected_defaults(self) -> None:
+        import re
+
         repo_root = Path(__file__).resolve().parent.parent
-        pf = (repo_root / "examples" / "evals" / "promptfoo.example.yaml").read_text(encoding="utf-8")
-        self.assertIn("http://127.0.0.1:8088/openai/v1", pf)
-        self.assertIn("http://127.0.0.1:8088/anthropic", pf)
-        self.assertNotRegex(pf, r"sk-[A-Za-z0-9_-]{20,}|jet_[A-Za-z0-9_-]{14,}|qx_[A-Za-z0-9_-]{14,}")
+        evals_dir = repo_root / "examples" / "evals"
+        secret_re = r"sk-[A-Za-z0-9_-]{20,}|jet_[A-Za-z0-9_-]{14,}|qx_[A-Za-z0-9_-]{14,}"
+        private_re = r"jetapi/|quanteex|codex-sale/|tail2efc37|disa-platform|home-infra-ux"
+        for cfg_name in ("promptfoo.example.yaml", "full.example.yaml"):
+            cfg_path = evals_dir / cfg_name
+            pf = cfg_path.read_text(encoding="utf-8")
+            self.assertIn("http://127.0.0.1:8088/openai/v1", pf)
+            self.assertIn("http://127.0.0.1:8088/anthropic", pf)
+            self.assertNotRegex(pf, secret_re)
+            self.assertNotRegex(pf, private_re)
+            if cfg_name == "full.example.yaml":
+                for role_lbl in ("architect", "critic", "worker", "scout", "editor"):
+                    self.assertIn(f'label: "{role_lbl}"', pf)
+            refs = re.findall(r"file://([^\s'\"]+)", pf)
+            self.assertGreaterEqual(len(refs), 1, f"{cfg_name} should reference modular test files")
+            for rel in refs:
+                ref_path = (evals_dir / rel).resolve()
+                self.assertTrue(ref_path.is_file(), f"Missing eval include: {rel}")
+                body = ref_path.read_text(encoding="utf-8")
+                self.assertIn("- description:", body)
+                self.assertNotRegex(body, secret_re)
+                self.assertNotRegex(body, private_re)
         cc = json.loads((repo_root / "clients" / "claude-code" / "settings.example.json").read_text(encoding="utf-8"))
         self.assertEqual(cc["env"].get("ENABLE_TOOL_SEARCH"), "auto")
         self.assertEqual(cc["env"].get("ANTHROPIC_BASE_URL"), "http://127.0.0.1:8088/anthropic")
