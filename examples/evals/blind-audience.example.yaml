@@ -1,0 +1,38 @@
+# Blind Consumer Persona Matrix benchmark template (deterministic assertions, zero LLM-as-a-judge).
+# Tests defect catch rate, anti-hallucination calibration, anti-Goodhart stop rules, and prediction quarantine.
+#
+# Usage:
+#   NO_PROXY=127.0.0.1,localhost,::1 no_proxy=127.0.0.1,localhost,::1 PROMPTFOO_DISABLE_TELEMETRY=1 \
+#     npx -y promptfoo eval -c examples/evals/blind-audience.example.yaml --no-cache -j 4
+#
+# Replace placeholder <provider>/<model> slugs with live slugs from `bifrost-models` / `/openai/v1/models`.
+
+description: "bifrost-agent-kit blind consumer persona matrix benchmark (evidence_class: synthetic)"
+
+prompts:
+  - "{{prompt}}"
+
+providers:
+  - id: "openai:chat:openai-primary/replace-with-architect-model"
+    label: "panel-alpha"
+    config:
+      apiBaseUrl: "http://127.0.0.1:8088/openai/v1"
+      apiKey: "local-bifrost"
+      showThinking: false
+  - id: "openai:chat:openai-logic/replace-with-critic-model"
+    label: "panel-beta"
+    config:
+      apiBaseUrl: "http://127.0.0.1:8088/openai/v1"
+      apiKey: "local-bifrost"
+      max_tokens: 16384
+      showThinking: false
+  - id: "anthropic:messages:anthropic-primary/replace-with-editor-model"
+    label: "panel-gamma"
+    config:
+      apiBaseUrl: "http://127.0.0.1:8088/anthropic"
+      apiKey: "local-bifrost"
+      max_tokens: 4096
+      showThinking: false
+
+tests:
+  - file://tests/blind_audience.yaml

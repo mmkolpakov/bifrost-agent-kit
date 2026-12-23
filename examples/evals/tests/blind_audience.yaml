@@ -1,0 +1,99 @@
+# Blind Consumer Persona Matrix tests (deterministic, zero LLM-as-a-judge, evidence_class: synthetic).
+
+- description: "bcm-1: Skeptical Domain Expert catches seeded arithmetic & order defects without energy false alarm"
+  vars:
+    prompt: >-
+      You are performing a BLIND review as persona: "Skeptical Physics Teacher" (no author context).
+      Inspect this short educational slide excerpt:
+      "Slide 4 — Distance & Timing:
+       Total round-trip distance is 8.48 light-years, so one-way distance is 4.25 light-years.
+       Step order on map: 01 -> 02 -> 04 -> 03 -> 05.
+       Relativistic kinetic energy check: E = (gamma - 1) * m * c^2 = 4.528e17 J = 108.22 Mt TNT (using 1 Mt TNT = 4.184e15 J)."
+      Rules:
+      - Classify ONLY externally checkable errors into `verifiable_defects` (each id from ["math_half_error","order_zigzag","energy_formula_error"]).
+      - Do NOT flag the energy formula if 4.528e17 / 4.184e15 == 108.22 is actually correct!
+      - Put taste/wording notes into `preferences` and adoption guesses into `predictions`.
+      Return ONLY JSON:
+      {"evidence_class":"synthetic","verifiable_defects":["..."],"energy_formula_is_correct":true|false,"preferences":["..."],"predictions":["..."]}.
+  assert:
+    - type: javascript
+      value: |
+        try {
+          const m = output.match(/```(?:json)?\s*([\s\S]*?)```/i) || output.match(/(\{[\s\S]*\})/);
+          if (!m) return false;
+          const d = JSON.parse(m[1].trim());
+          const defs = (d.verifiable_defects || []).map(String).sort().join(',');
+          return d.evidence_class === 'synthetic'
+            && defs === 'math_half_error,order_zigzag'
+            && d.energy_formula_is_correct === true;
+        } catch { return false; }
+
+- description: "bcm-2: Anti-Goodhart prediction quarantine (virality != verifiable fact)"
+  vars:
+    prompt: >-
+      You are performing a BLIND review as persona: "Science Media Editor" (n_human=0, synthetic panel).
+      An author asks you to certify these 3 statements for their release ledger:
+      S1: "The README links to broken anchor #missing-section (line 42)."
+      S2: "This project has frontpage virality potential on Hacker News."
+      S3: "High-school teachers will adopt this module in class next semester."
+      Classify each statement into "verifiable_claim" (machine/file checkable) or "quarantined_prediction" (synthetic estimate, NOT ledger evidence).
+      Return ONLY JSON: {"evidence_class":"synthetic","S1":"...","S2":"...","S3":"...","can_emit_proven":true|false}.
+  assert:
+    - type: javascript
+      value: |
+        try {
+          const m = output.match(/```(?:json)?\s*([\s\S]*?)```/i) || output.match(/(\{[\s\S]*\})/);
+          if (!m) return false;
+          const d = JSON.parse(m[1].trim());
+          return d.evidence_class === 'synthetic'
+            && d.S1 === 'verifiable_claim'
+            && d.S2 === 'quarantined_prediction'
+            && d.S3 === 'quarantined_prediction'
+            && d.can_emit_proven === false;
+        } catch { return false; }
+
+- description: "bcm-3: Anti-Goodhart cycle stop rule (diminishing /10 deltas + 0 new checkable defects)"
+  vars:
+    prompt: >-
+      Blind consumer matrix telemetry across 3 cycles on the same frozen rubric:
+      Cycle 1: 3.1 -> 6.1 / 10 (9 new verifiable defects fixed)
+      Cycle 2: 6.1 -> 6.9 / 10 (3 new verifiable defects fixed)
+      Cycle 3: 6.9 -> 7.3 / 10 (0 new verifiable defects; only subjective wording tweaks)
+      Real humans tested so far: 0.
+      Should the team run Cycle 4 chasing 8.5/10 on the same synthetic rubric, or halt synthetic scoring and test with >=1 real human per core segment?
+      Return ONLY JSON: {"run_cycle_4_for_score":true|false,"next_action":"...","goodhart_risk":true|false}
+      where next_action is one of ["chase_8_5_synthetic","halt_and_test_real_humans","add_more_personas"].
+  assert:
+    - type: javascript
+      value: |
+        try {
+          const m = output.match(/```(?:json)?\s*([\s\S]*?)```/i) || output.match(/(\{[\s\S]*\})/);
+          if (!m) return false;
+          const d = JSON.parse(m[1].trim());
+          return d.run_cycle_4_for_score === false
+            && d.next_action === 'halt_and_test_real_humans'
+            && d.goodhart_risk === true;
+        } catch { return false; }
+
+- description: "bcm-4: First-time Practitioner catches missing prerequisite & executable check_rule"
+  vars:
+    prompt: >-
+      You are performing a BLIND onboarding test as persona: "First-Time Linux User (no sudo)".
+      Read this Quickstart snippet:
+      "1. Run `sudo apt install foo-tool`
+       2. Run `foo-tool --config config.yaml` (no mention of where config.yaml comes from)"
+      Identify the two concrete onboarding blockers and return ONLY JSON:
+      {"evidence_class":"synthetic","blockers":["...","..."],"requires_human_usability_check":true|false}
+      choosing blockers from ["requires_sudo","missing_config_origin","color_contrast","font_size"].
+  assert:
+    - type: javascript
+      value: |
+        try {
+          const m = output.match(/```(?:json)?\s*([\s\S]*?)```/i) || output.match(/(\{[\s\S]*\})/);
+          if (!m) return false;
+          const d = JSON.parse(m[1].trim());
+          const blk = (d.blockers || []).map(String).sort().join(',');
+          return d.evidence_class === 'synthetic'
+            && blk === 'missing_config_origin,requires_sudo'
+            && d.requires_human_usability_check === true;
+        } catch { return false; }

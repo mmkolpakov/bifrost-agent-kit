@@ -78,7 +78,7 @@ examples/
   providers/                # Generic multi-protocol template + 3 gateway examples (see disclaimer)
   policy/                   # Starter SSOT policy template
   roles/                    # Layer 3 abstract role-to-model mapping (scout/worker/critic/auditor/architect/editor/prover)
-  evals/                    # Modular Promptfoo YAML templates (5-task smoke + 25-task full suite across UI/math/platform/infra/public)
+  evals/                    # Modular Promptfoo YAML templates (5-task smoke, 25-task full suite, and blind-audience anti-Goodhart matrix)
   recipes/                  # Optional client-side MCP recipes (web/local search, anti-tunnel research workflow)
 clients/
   codex/                    # Codex CLI/Desktop preset: config snippet, NO_PROXY wrappers, README

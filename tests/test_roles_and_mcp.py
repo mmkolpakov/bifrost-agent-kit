@@ -699,7 +699,7 @@ class TestRolesBenchAndObservability(unittest.TestCase):
         evals_dir = repo_root / "examples" / "evals"
         secret_re = r"sk-[A-Za-z0-9_-]{20,}|jet_[A-Za-z0-9_-]{14,}|qx_[A-Za-z0-9_-]{14,}"
         private_re = r"jetapi/|quanteex|codex-sale/|tail2efc37|disa-platform|home-infra-ux"
-        for cfg_name in ("promptfoo.example.yaml", "full.example.yaml"):
+        for cfg_name in ("promptfoo.example.yaml", "full.example.yaml", "blind-audience.example.yaml"):
             cfg_path = evals_dir / cfg_name
             pf = cfg_path.read_text(encoding="utf-8")
             self.assertIn("http://127.0.0.1:8088/openai/v1", pf)
@@ -709,15 +709,25 @@ class TestRolesBenchAndObservability(unittest.TestCase):
             if cfg_name == "full.example.yaml":
                 for role_lbl in ("architect", "critic", "worker", "scout", "editor"):
                     self.assertIn(f'label: "{role_lbl}"', pf)
+            if cfg_name == "blind-audience.example.yaml":
+                self.assertIn("evidence_class", pf)
             refs = re.findall(r"file://([^\s'\"]+)", pf)
             self.assertGreaterEqual(len(refs), 1, f"{cfg_name} should reference modular test files")
             for rel in refs:
                 ref_path = (evals_dir / rel).resolve()
+                self.assertTrue(
+                    ref_path.is_relative_to(evals_dir.resolve()),
+                    f"Eval include escapes evals dir: {rel}",
+                )
                 self.assertTrue(ref_path.is_file(), f"Missing eval include: {rel}")
                 body = ref_path.read_text(encoding="utf-8")
                 self.assertIn("- description:", body)
                 self.assertNotRegex(body, secret_re)
                 self.assertNotRegex(body, private_re)
+        guardrail = (repo_root / "presets" / "skills" / "AGENTS-skills-guardrail.md").read_text(encoding="utf-8")
+        self.assertIn("Blind Consumer Matrix", guardrail)
+        self.assertIn("synthetic_audience", guardrail)
+        self.assertIn("OBSERVED", guardrail)
         cc = json.loads((repo_root / "clients" / "claude-code" / "settings.example.json").read_text(encoding="utf-8"))
         self.assertEqual(cc["env"].get("ENABLE_TOOL_SEARCH"), "auto")
         self.assertEqual(cc["env"].get("ANTHROPIC_BASE_URL"), "http://127.0.0.1:8088/anthropic")
