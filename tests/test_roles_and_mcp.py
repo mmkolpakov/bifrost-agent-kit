@@ -6,7 +6,10 @@ import importlib.util
 import json
 import os
 import tempfile
-import tomllib
+try:
+    import tomllib  # Python 3.11+
+except ModuleNotFoundError:  # pragma: no cover - Python 3.10 fallback
+    tomllib = None
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -52,10 +55,16 @@ class TestRolesSync(unittest.TestCase):
             # Idempotent on second pass
             self.assertEqual(updated, sync_roles.upsert_block(updated, sync_roles.render_toml_block(roles)))
 
-            parsed = tomllib.loads(updated)
-            self.assertEqual(parsed["model"], "prov-a/default")
-            self.assertEqual(parsed["profiles"]["worker"]["model"], "prov-a/fast-1")
-            self.assertEqual(parsed["profiles"]["critic"]["model_reasoning_effort"], "high")
+            if tomllib is not None:
+                parsed = tomllib.loads(updated)
+                self.assertEqual(parsed["model"], "prov-a/default")
+                self.assertEqual(parsed["profiles"]["worker"]["model"], "prov-a/fast-1")
+                self.assertEqual(parsed["profiles"]["critic"]["model_reasoning_effort"], "high")
+            else:
+                self.assertIn('model = "prov-a/default"', updated)
+                self.assertIn("[profiles.worker]", updated)
+                self.assertIn('model = "prov-a/fast-1"', updated)
+                self.assertIn('model_reasoning_effort = "high"', updated)
 
             # Codex 0.178+ standalone <role>.config.toml sync + legacy inline block stripping
             cleaned = sync_roles.strip_legacy_block(updated)
@@ -65,8 +74,12 @@ class TestRolesSync(unittest.TestCase):
             dirty, changes = sync_roles.sync_profile_files(roles, root)
             self.assertTrue(dirty)
             self.assertEqual(len(changes), 2)
-            worker_cfg = tomllib.loads((root / "worker.config.toml").read_text(encoding="utf-8"))
-            self.assertEqual(worker_cfg["model"], "prov-a/fast-1")
+            worker_text = (root / "worker.config.toml").read_text(encoding="utf-8")
+            if tomllib is not None:
+                worker_cfg = tomllib.loads(worker_text)
+                self.assertEqual(worker_cfg["model"], "prov-a/fast-1")
+            else:
+                self.assertIn('model = "prov-a/fast-1"', worker_text)
             # Idempotent on second pass
             dirty2, _ = sync_roles.sync_profile_files(roles, root)
             self.assertFalse(dirty2)
