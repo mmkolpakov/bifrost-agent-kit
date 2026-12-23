@@ -32,7 +32,7 @@ providers:
     config:
       apiBaseUrl: "http://127.0.0.1:8088/anthropic"
       apiKey: "local-bifrost"
-      max_tokens: 4096
+      max_tokens: 16384
       showThinking: false
 
 tests:

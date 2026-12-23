@@ -94,10 +94,16 @@ class TestRolesSync(unittest.TestCase):
             roles = sync_roles.load_roles(same_fam)
             self.assertEqual(len(sync_roles.check_family_diversity(roles)), 1)
 
-            bad_name = root / "bad.json"
-            bad_name.write_text(json.dumps({"roles": {"bad.name": {"model": "p/m"}}}), encoding="utf-8")
-            with self.assertRaises(SystemExit):
-                sync_roles.load_roles(bad_name)
+            for bad_payload in (
+                {"roles": {"bad.name": {"model": "p/m"}}},
+                {"roles": {"worker\n": {"model": "p/m"}}},
+                {"roles": {"worker": {"model": 123}}},
+                {"roles": {"worker": {"model": "p/m", "family": ["not-a-str"]}}},
+            ):
+                bad_name = root / "bad.json"
+                bad_name.write_text(json.dumps(bad_payload), encoding="utf-8")
+                with self.assertRaises(SystemExit, msg=f"Should reject {bad_payload}"):
+                    sync_roles.load_roles(bad_name)
 
     def test_headless_resolve_role_and_schema_guard(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
