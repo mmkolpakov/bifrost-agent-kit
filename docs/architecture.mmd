@@ -1,0 +1,10 @@
+flowchart LR
+    subgraph Clients["Coding agents"]
+        C1["Codex CLI / Desktop"]
+        C2["Claude Code"]
+        C3["Qwen Code / MCP clients"]
+    end
+    Clients --> GW["Local Bifrost gateway<br/>127.0.0.1:8088"]
+    GW --> Up["Cloud or local models"]
+    Cfg["Presets & systemd"] -.-> GW
+    Pol["Shared policy & roles"] -.-> Clients

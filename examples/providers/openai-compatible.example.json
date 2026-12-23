@@ -1,0 +1,31 @@
+{
+  "providers": {
+    "openai-primary": {
+      "keys": [
+        {
+          "name": "openai-primary-key",
+          "value": "env.OPENAI_PRIMARY_API_KEY",
+          "models": ["*"],
+          "weight": 1
+        }
+      ],
+      "network_config": {
+        "base_url": "https://api.openai.com",
+        "default_request_timeout_in_seconds": 300,
+        "max_retries": 1,
+        "retry_backoff_initial": 500,
+        "retry_backoff_max": 4000
+      },
+      "custom_provider_config": {
+        "base_provider_type": "openai",
+        "allowed_requests": {
+          "list_models": true,
+          "chat_completion": true,
+          "chat_completion_stream": true,
+          "responses": true,
+          "responses_stream": true
+        }
+      }
+    }
+  }
+}

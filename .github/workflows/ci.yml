@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Run unit test suite (strict warnings)
+        run: python3 -W error -m unittest discover -s tests -v
+      - name: Validate JSON/TOML templates and shell syntax
+        run: |
+          python3 - <<'PY'
+          import glob, json, sys
+          for path in sorted(glob.glob("presets/**/*.json", recursive=True) + glob.glob("examples/**/*.json", recursive=True) + glob.glob("clients/**/*.json", recursive=True) + ["bifrost/config.template.json"]):
+              with open(path, encoding="utf-8") as fh:
+                  json.load(fh)
+          print("All JSON templates valid.")
+          PY
+          bash -n install.sh bifrost/run-bifrost.sh clients/codex/wrappers/codex clients/codex/wrappers/chatgpt

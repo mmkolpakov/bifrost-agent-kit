@@ -1,0 +1,15 @@
+[project]
+name = "bifrost-agent-kit"
+version = "1.6.3"
+description = "Unofficial companion setup for running coding agents (Codex, Claude Code, Qwen Code, and MCP clients) through one local Bifrost gateway on Linux."
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.10"
+authors = [
+  { name = "Maxim Kolpakov", url = "https://github.com/mmkolpakov" },
+  { name = "Fedor Kolpakov" },
+]
+dependencies = []
+
+[project.urls]
+Repository = "https://github.com/mmkolpakov/bifrost-agent-kit"

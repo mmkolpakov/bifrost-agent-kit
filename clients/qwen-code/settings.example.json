@@ -1,0 +1,10 @@
+{
+  "security": {
+    "auth": {
+      "selectedType": "openai"
+    }
+  },
+  "model": {
+    "name": "openai-primary/your-model-id"
+  }
+}

@@ -6,6 +6,7 @@
 *.db-wal
 *.db-shm
 .backup.lock
+.claude/
 __pycache__/
 *.pyc
 .DS_Store
