@@ -32,6 +32,32 @@ DEFAULT_LOGS_DB = Path(os.path.expanduser(os.environ.get("BIFROST_LOGS_DB", str(
 DEFAULT_BENCH_LOG = Path(os.path.expanduser("~/.cache/bifrost/bench.jsonl"))
 _DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 _ROLE_UA_RE = re.compile(r"\brole=([A-Za-z0-9_-]+)\b")
+_EXTERNAL_GROUNDING_TOOLS = frozenset({
+    "resolve_library_id",
+    "query_docs",
+    "resolve-library-id",
+    "query-docs",
+    "search_web",
+    "web_search",
+    "fetch_url",
+    "read_url_content",
+})
+_EXTERNAL_GROUNDING_PREFIXES = (
+    "arxiv_",
+    "openalex_",
+    "pubmed_",
+    "europepmc_",
+    "biorxiv_",
+    "clinical_trials_",
+    "context7",
+)
+
+
+def _is_external_grounding_tool(name: str) -> bool:
+    low = name.strip().lower()
+    if low in _EXTERNAL_GROUNDING_TOOLS:
+        return True
+    return any(low.startswith(p) for p in _EXTERNAL_GROUNDING_PREFIXES)
 
 
 def _extract_json_strict(text: str) -> Any:
@@ -400,6 +426,21 @@ def format_observability_report(logs_db: Path, days: int = 7, roles_path: Path |
             for nm, cnt in sorted(tool_calls.items(), key=lambda kv: (-kv[1], kv[0]))[:20]:
                 top_c = ", ".join(f"{c}:{v}" for c, v in sorted(tool_clients[nm].items(), key=lambda kv: (-kv[1], kv[0]))[:3])
                 lines.append(f"| `{nm}` | {cnt} | {tool_reqs.get(nm, 0)} | {top_c} |")
+        ext_calls = sum(cnt for nm, cnt in tool_calls.items() if _is_external_grounding_tool(nm))
+        role_tagged_calls = sum(
+            len(items) for rname, items in by_role_tagged.items() if rname not in ("direct", "diag")
+        )
+        if ext_calls > 0:
+            ratio_str = f"{role_tagged_calls / ext_calls:.1f}:1"
+        elif role_tagged_calls > 0:
+            ratio_str = "inf (0 external)"
+        else:
+            ratio_str = "n/a"
+        lines.append("")
+        lines.append(
+            f"> Grounding ratio (logs.db tool_call_names only — excludes host-native search outside Bifrost): "
+            f"external_calls={ext_calls}, role_calls={role_tagged_calls}, role:external={ratio_str}"
+        )
     return "\n".join(lines)
 
 

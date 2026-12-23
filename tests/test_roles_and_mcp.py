@@ -499,7 +499,7 @@ class TestRolesBenchAndObservability(unittest.TestCase):
                 "INSERT INTO logs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))",
                 [
                     ("gw", "fast-worker", "success", "stop", 1200.0, 1000, 900, 100, 0.001, "codex_exec/0.178.0", '["exec_command", "apply_patch"]'),
-                    ("gw", "fast-worker", "success", "incomplete", 2000.0, 1000, 800, 200, 0.002, "codex_exec/0.178.0", "exec_command, codegraph_explore"),
+                    ("gw", "fast-worker", "success", "incomplete", 2000.0, 1000, 800, 200, 0.002, "codex_exec/0.178.0", "exec_command, codegraph_explore, resolve_library_id"),
                     ("gw", "logic-critic", "success", "stop", 3000.0, 500, 0, 150, 0.003, "bifrost-mcp/1.4.2 role=critic", ""),
                     # Shared model mapped to 2 roles must NOT be ambiguously inferred
                     ("gw", "shared-model", "success", "stop", 1500.0, 500, 0, 50, 0.001, "codex_exec/0.178.0", "[]"),
@@ -517,6 +517,11 @@ class TestRolesBenchAndObservability(unittest.TestCase):
             self.assertIn("### Top Tools (via logs.db tool_call_names)", rep)
             self.assertIn("| `exec_command` | 2 | 2 | codex_exec:2 |", rep)
             self.assertIn("| `codegraph_explore` | 1 | 1 | codex_exec:1 |", rep)
+            self.assertIn(
+                "Grounding ratio (logs.db tool_call_names only — excludes host-native search outside Bifrost): "
+                "external_calls=1, role_calls=1, role:external=1.0:1",
+                rep,
+            )
 
             # Verify MCP tool_bifrost_status parity (inferred roles + top tools)
             with (

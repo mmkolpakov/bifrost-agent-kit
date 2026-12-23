@@ -6,7 +6,7 @@
       "model": "openai-fast/replace-with-fast-triage-model",
       "family": "family-a",
       "reasoning_effort": "low",
-      "purpose": "GROUNDING_PACK extraction (path:line, commands, unknowns), batch triage/screening, parallel repo/literature sweeps (<=4 in-flight)"
+      "purpose": "External prior-art retrieval (Context7/arXiv/OpenAlex/web with URL/DOI anchors), GROUNDING_PACK extraction (path:line, commands, unknowns), batch triage/screening (<=4 in-flight)"
     },
     "worker": {
       "model": "openai-coding/replace-with-long-horizon-coder",
@@ -18,7 +18,7 @@
       "model": "openai-logic/replace-with-reasoning-critic",
       "family": "family-c",
       "reasoning_effort": "low",
-      "purpose": "Evidence-anchored (path:line, PASS|DEFER|FAIL) cross-family logic, contract, edge-case, and proof-step review"
+      "purpose": "Evidence-anchored (path:line, PASS|DEFER|FAIL) cross-family logic, contract, edge-case, and whole-artifact coherence review (engineering verdicts only; never scientific GO)"
     },
     "auditor": {
       "model": "openai-sec/replace-with-security-model",
@@ -36,7 +36,7 @@
       "model": "anthropic-primary/replace-with-frontier-editor",
       "family": "family-f",
       "reasoning_effort": "high",
-      "purpose": "Red-team review, deep refactors, and prose/API judgment"
+      "purpose": "Red-team review, deep refactors, prose/API judgment, and consolidation pass with authority to cut caveats/hedges"
     },
     "prover": {
       "model": "openai-math/replace-with-async-math-prover",
