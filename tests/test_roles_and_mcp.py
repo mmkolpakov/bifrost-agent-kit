@@ -538,6 +538,16 @@ class TestRolesBenchAndObservability(unittest.TestCase):
             self.assertIn("- exec_command: calls=2", status)
             self.assertIn("- codegraph_explore: calls=1", status)
 
+    def test_example_configs_have_no_secrets_and_expected_defaults(self) -> None:
+        repo_root = Path(__file__).resolve().parent.parent
+        pf = (repo_root / "examples" / "evals" / "promptfoo.example.yaml").read_text(encoding="utf-8")
+        self.assertIn("http://127.0.0.1:8088/openai/v1", pf)
+        self.assertIn("http://127.0.0.1:8088/anthropic", pf)
+        self.assertNotRegex(pf, r"sk-[A-Za-z0-9_-]{20,}|jet_[A-Za-z0-9_-]{14,}|qx_[A-Za-z0-9_-]{14,}")
+        cc = json.loads((repo_root / "clients" / "claude-code" / "settings.example.json").read_text(encoding="utf-8"))
+        self.assertEqual(cc["env"].get("ENABLE_TOOL_SEARCH"), "auto")
+        self.assertEqual(cc["env"].get("ANTHROPIC_BASE_URL"), "http://127.0.0.1:8088/anthropic")
+
 
 if __name__ == "__main__":
     unittest.main()

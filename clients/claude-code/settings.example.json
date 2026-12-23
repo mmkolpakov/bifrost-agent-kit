@@ -4,6 +4,7 @@
     "ANTHROPIC_AUTH_TOKEN": "local-bifrost",
     "ANTHROPIC_API_KEY": "",
     "ANTHROPIC_MODEL": "anthropic-primary/replace-with-claude-model",
+    "ENABLE_TOOL_SEARCH": "auto",
     "NO_PROXY": "127.0.0.1,localhost,::1",
     "no_proxy": "127.0.0.1,localhost,::1"
   }

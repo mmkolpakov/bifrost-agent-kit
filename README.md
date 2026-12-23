@@ -78,6 +78,7 @@ examples/
   providers/                # Generic multi-protocol template + 3 gateway examples (see disclaimer)
   policy/                   # Starter SSOT policy template
   roles/                    # Layer 3 abstract role-to-model mapping (scout/worker/critic/auditor/architect/editor/prover)
+  evals/                    # Upstream Promptfoo YAML template for side-by-side role/model benchmarks via Bifrost
   recipes/                  # Optional client-side MCP recipes (web/local search, anti-tunnel research workflow)
 clients/
   codex/                    # Codex CLI/Desktop preset: config snippet, NO_PROXY wrappers, README
@@ -164,7 +165,7 @@ Session pack/restore, redacted Git archives, and cross-agent handoff live in a s
 To avoid mixing plumbing, methodologies, and model churn:
 1. **Layer 1 — Gateway & Tools:** Bifrost config, MCP bridge (`bifrost-models` / `bifrost-mcp-server`), cooldown health cache (`~/.config/bifrost/config.json`, `bifrost-sync-codex-catalog`).
 2. **Layer 2 — Agent Skills:** Vendor-neutral skills (`SKILL.md`, `skills.lock` via `ai-skills-sync`); skills never reference vendor model IDs.
-3. **Layer 3 — Abstract Role Bindings (optional):** `~/.config/bifrost/roles.json` (`schema_version: 1`) maps abstract roles (`scout`, `worker`, `critic`, `auditor`, `architect`, `editor`, `prover`) to current models (keeping distinct families across `worker`, `critic`, and `prover`). Run `bifrost-sync-roles` to generate native Codex `~/.codex/<role>.config.toml` profiles (`codex exec -p worker`, or `--legacy-inline` for Codex `<0.178`), `bifrost-resolve-role <role>` (or stdin JSON) for headless harness/CI scripts (DeepSeek Harness, SuperAgent, OpenCode), and `role=` in `bifrost-mcp-server`.
+3. **Layer 3 — Abstract Role Bindings (optional):** `~/.config/bifrost/roles.json` (`schema_version: 1`) maps abstract roles (`scout`, `worker`, `critic`, `auditor`, `architect`, `editor`, `prover`) to current models (keeping distinct families across `worker`, `critic`, and `prover`). Run `bifrost-sync-roles` to generate native Codex `~/.codex/<role>.config.toml` profiles (`codex exec -p worker`, or `--legacy-inline` for Codex `<0.178`), `bifrost-resolve-role <role>` (or stdin JSON) for headless harness/CI scripts (DeepSeek Harness, SuperAgent, OpenCode), and `role=` in `bifrost-mcp-server`. For broader multi-model/role comparisons beyond the built-in 5-task `bifrost-roles-bench` smoke check, run upstream [Promptfoo](https://github.com/promptfoo/promptfoo) directly against local Bifrost (`examples/evals/promptfoo.example.yaml`, zero Docker required).
 
 ## v1.0 Stability, Extension Seams, and Kill-Switch
 
