@@ -112,9 +112,8 @@ class TestRolesSync(unittest.TestCase):
                                 "model": "gw/qwen4-max",
                                 "family": "qwen",
                                 "reasoning_effort": "low",
-                                "execution": "stateless_mcp",
-                                "author_visibility": "hidden",
-                                "requires_world_grounding": True,
+                                "fallback_models": ["gw-backup/qwen4-ultra"],
+                                "extensions": {"org.example": {"team": "core"}},
                                 "purpose": "review",
                             },
                             "editor": {"model": "gw-anthropic/claude-opus-5-5", "family": "anthropic", "reasoning_effort": "high", "purpose": "edit"},
@@ -128,15 +127,16 @@ class TestRolesSync(unittest.TestCase):
             self.assertEqual(c_out["schema_version"], 1)
             self.assertEqual(c_out["protocol"], "openai_responses")
             self.assertEqual(c_out["base_url"], "http://127.0.0.1:8088/openai/v1")
-            self.assertEqual(c_out["execution"], "stateless_mcp")
-            self.assertEqual(c_out["author_visibility"], "hidden")
-            self.assertTrue(c_out["requires_world_grounding"])
+            self.assertEqual(c_out["fallback_models"], ["gw-backup/qwen4-ultra"])
+            self.assertEqual(c_out["extensions"], {"org.example": {"team": "core"}})
 
-            # Invalid epistemic fields must be rejected loudly
+            # Zero Dead JSON: unknown core fields and invalid fallback_models/extensions must fail loudly
             for bad_field in (
-                {"execution": "magic_mode"},
-                {"author_visibility": "secret"},
-                {"requires_world_grounding": "yes"},
+                {"dead_unused_flag": True},
+                {"tier": "dedicated"},
+                {"fallback_models": "not-a-list"},
+                {"fallback_models": ["p/m"]},  # duplicates primary model
+                {"extensions": ["not-a-dict"]},
             ):
                 bad_ep = root / "bad_ep.json"
                 bad_ep.write_text(json.dumps({"roles": {"a": {"model": "p/m", **bad_field}}}), encoding="utf-8")
@@ -690,6 +690,56 @@ class TestMcpRolesAndAnthropicTruncation(unittest.TestCase):
         self.assertTrue("turns=2" in r1 or "turns=2" in r2)
         mcp_server._THREADS.clear()
 
+    def test_runtime_fallback_models_on_transient_errors_only(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            rp = Path(tmp) / "roles.json"
+            rp.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "roles": {
+                            "critic": {
+                                "model": "gw/primary-critic",
+                                "fallback_models": ["gw-backup/backup-critic"],
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            seen_models: list[str] = []
+
+            def fail_525_then_ok(_method, _url, body=None, **_kw):
+                m = body["model"]
+                seen_models.append(m)
+                if m == "gw/primary-critic":
+                    raise RuntimeError("HTTP 525 from http://127.0.0.1:8088/openai/v1/responses: SSL handshake failed")
+                return {"status": "completed", "output_text": "Recovered on backup", "usage": {"input_tokens": 20, "output_tokens": 5}}
+
+            with (
+                mock.patch.object(mcp_server, "BIFROST_ROLES_PATH", str(rp)),
+                mock.patch.object(mcp_server, "_http_json", side_effect=fail_525_then_ok),
+            ):
+                out = mcp_server.tool_ask_model({"role": "critic", "prompt": "check"})
+            self.assertEqual(seen_models, ["gw/primary-critic", "gw-backup/backup-critic"])
+            self.assertIn("Recovered on backup", out)
+            self.assertIn("[fallback: gw/primary-critic -> gw-backup/backup-critic]", out)
+
+            # Non-transient HTTP 400 must NOT trigger fallback
+            seen_400: list[str] = []
+
+            def fail_400(_method, _url, body=None, **_kw):
+                seen_400.append(body["model"])
+                raise RuntimeError("HTTP 400 from http://127.0.0.1:8088/openai/v1/responses: invalid_request")
+
+            with (
+                mock.patch.object(mcp_server, "BIFROST_ROLES_PATH", str(rp)),
+                mock.patch.object(mcp_server, "_http_json", side_effect=fail_400),
+            ):
+                with self.assertRaises(RuntimeError):
+                    mcp_server.tool_ask_model({"role": "critic", "prompt": "check"})
+            self.assertEqual(seen_400, ["gw/primary-critic"])
+
 
 class TestRolesBenchAndObservability(unittest.TestCase):
     def test_static_graders_pass_and_reject(self) -> None:
@@ -867,12 +917,10 @@ class TestRolesBenchAndObservability(unittest.TestCase):
                 self.assertIn("- description:", body)
                 self.assertNotRegex(body, secret_re)
                 self.assertNotRegex(body, private_re)
-        # Validate examples/roles/roles.example.json loads cleanly with epistemic fields
+        # Validate examples/roles/roles.example.json loads cleanly under Zero Dead JSON with fallback_models
         ex_roles = sync_roles.load_roles(repo_root / "examples" / "roles" / "roles.example.json")
-        self.assertEqual(ex_roles["critic"]["execution"], "stateless_mcp")
-        self.assertEqual(ex_roles["critic"]["author_visibility"], "hidden")
-        self.assertTrue(ex_roles["critic"]["requires_world_grounding"])
-        self.assertEqual(ex_roles["auditor"]["execution"], "isolated_subagent")
+        self.assertEqual(len(ex_roles["critic"]["fallback_models"]), 1)
+        self.assertEqual(len(ex_roles["editor"]["fallback_models"]), 1)
         guardrail = (repo_root / "presets" / "skills" / "AGENTS-skills-guardrail.md").read_text(encoding="utf-8")
         self.assertIn("Blind Consumer Matrix", guardrail)
         self.assertIn("Blind to Author", guardrail)

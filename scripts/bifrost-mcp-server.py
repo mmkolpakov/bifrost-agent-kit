@@ -73,11 +73,12 @@ CHAT_PROVIDERS = {
 }
 
 SERVER_NAME = "bifrost-models"
-SERVER_VERSION = "1.6.0"
+SERVER_VERSION = "1.7.0"
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
 MAX_THREADS = 64
 MAX_THREAD_TURNS = 40
 _THREAD_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
+_TRANSIENT_HTTP_RE = re.compile(r"\bHTTP (429|500|502|503|504|520|522|524|525|529)\b")
 
 DEFAULT_SERVER_INSTRUCTIONS = (
     f"Local stdio MCP bridge to Bifrost ({BIFROST_BASE_URL}). "
@@ -1073,13 +1074,46 @@ def _call_responses(
     return text, f"[{model} | {ms}ms | {tok}]"
 
 
+def _resolve_role_fallbacks(role: str | None, primary_model: str, roles_path: str | None = None) -> list[str]:
+    if not role:
+        return []
+    roles = _load_roles(roles_path, strict=False)
+    spec = roles.get(role)
+    if not isinstance(spec, dict):
+        return []
+    raw = spec.get("fallback_models")
+    if not isinstance(raw, list):
+        return []
+    out: list[str] = []
+    seen = {primary_model}
+    for item in raw:
+        if isinstance(item, str) and item.strip() and item.strip() not in seen:
+            seen.add(item.strip())
+            out.append(item.strip())
+    return out
+
+
+def _is_transient_fallback_error(exc: Exception) -> bool:
+    if isinstance(exc, (TimeoutError, socket.timeout)):
+        return True
+    if not isinstance(exc, RuntimeError):
+        return False
+    msg = str(exc)
+    if "Connection error calling" in msg:
+        return True
+    if _TRANSIENT_HTTP_RE.search(msg):
+        return True
+    if any(tok in msg for tok in ('"status_code":429', '"status_code":502', '"status_code":503', '"status_code":504', '"status_code":525')):
+        return True
+    return False
+
+
 def tool_ask_model(args: dict[str, Any]) -> str:
-    model, effort, used_role = _resolve_target(args.get("model"), args.get("role"), args.get("reasoning_effort"))
+    primary_model, effort, used_role = _resolve_target(args.get("model"), args.get("role"), args.get("reasoning_effort"))
     new_msgs = _normalize_messages(args.get("prompt"), args.get("messages"))
     if not new_msgs:
         raise ValueError("Provide either 'prompt' or a non-empty 'messages' array.")
     images = _load_images(args.get("images"))
-    proto = _provider_protocol(model)
     timeout_s = int(args.get("timeout_s") or DEFAULT_TIMEOUT_S)
     thread_id = _validate_thread_id(args.get("thread_id"))
     raw_prefix = args.get("cache_prefix")
@@ -1087,10 +1121,13 @@ def tool_ask_model(args: dict[str, Any]) -> str:
     system = args.get("system")
     reset_thread = bool(args.get("reset_thread", False))
 
-    def _execute_call() -> str:
+    candidates = [primary_model] + _resolve_role_fallbacks(used_role, primary_model)
+
+    def _run_candidate(cand_model: str) -> str:
+        proto = _provider_protocol(cand_model)
         if thread_id:
             eff_system, eff_prefix, prior_history = _thread_prepare(
-                thread_id, model, system, cache_prefix, reset=reset_thread
+                thread_id, cand_model, system, cache_prefix, reset=reset_thread
             )
             msgs = prior_history + new_msgs
             prompt_arg = None if prior_history else args.get("prompt")
@@ -1101,32 +1138,45 @@ def tool_ask_model(args: dict[str, Any]) -> str:
 
         if proto == "anthropic":
             text, footer = _call_anthropic(
-                model, msgs, eff_system, args.get("max_tokens"), args.get("temperature"), timeout_s,
+                cand_model, msgs, eff_system, args.get("max_tokens"), args.get("temperature"), timeout_s,
                 role_tag=used_role, reasoning_effort=effort, images=images,
                 cache_prefix=eff_prefix, enable_turn_cache=bool(thread_id),
             )
         elif proto == "chat":
             text, footer = _call_chat(
-                model, msgs, eff_system, effort, args.get("max_tokens"), args.get("temperature"), timeout_s,
+                cand_model, msgs, eff_system, effort, args.get("max_tokens"), args.get("temperature"), timeout_s,
                 role_tag=used_role, images=images, cache_prefix=eff_prefix,
             )
         else:
             text, footer = _call_responses(
-                model, prompt_arg, msgs, eff_system, effort, args.get("max_tokens"), args.get("temperature"), timeout_s,
+                cand_model, prompt_arg, msgs, eff_system, effort, args.get("max_tokens"), args.get("temperature"), timeout_s,
                 role_tag=used_role, images=images, cache_prefix=eff_prefix,
             )
 
         if thread_id and text and "[WARNING:" not in text and not text.startswith("(only thinking tokens"):
-            turns = _thread_commit(thread_id, model, eff_system, eff_prefix, new_msgs, text)
+            turns = _thread_commit(thread_id, cand_model, eff_system, eff_prefix, new_msgs, text)
             footer = f"[thread={thread_id} turns={turns}] {footer}"
+        if cand_model != primary_model:
+            footer = f"[fallback: {primary_model} -> {cand_model}] {footer}"
         if used_role:
             footer = f"[role={used_role}] {footer}"
         return f"{text.strip() if text else '(empty response)'}\n\n{footer}"
 
-    if thread_id:
-        with _get_thread_key_lock(thread_id, model):
-            return _execute_call()
-    return _execute_call()
+    last_exc: Exception | None = None
+    for idx, cand_model in enumerate(candidates):
+        try:
+            if thread_id:
+                with _get_thread_key_lock(thread_id, cand_model):
+                    return _run_candidate(cand_model)
+            return _run_candidate(cand_model)
+        except Exception as exc:
+            last_exc = exc
+            if idx + 1 < len(candidates) and _is_transient_fallback_error(exc):
+                _log(f"Transient error on {cand_model} ({exc}); falling back to {candidates[idx + 1]}")
+                continue
+            raise
+    assert last_exc is not None
+    raise last_exc
 
 
 def tool_compare_models(args: dict[str, Any]) -> str:
