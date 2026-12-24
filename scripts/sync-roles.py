@@ -40,12 +40,15 @@ _ALLOWED_ROLE_KEYS = {
     "disabled_mcp_servers",
     "timeout_s",
     "stream_idle_timeout_s",
+    "max_tokens",
     "extensions",
 }
 MAX_FALLBACK_MODELS = 4
 MAX_DISABLED_MCP_SERVERS = 32
 MIN_TIMEOUT_S = 10
 MAX_TIMEOUT_S = 3600
+MIN_MAX_TOKENS = 256
+MAX_MAX_TOKENS = 131072
 
 
 def load_roles(path: Path) -> dict[str, dict[str, Any]]:
@@ -145,6 +148,14 @@ def load_roles(path: Path) -> dict[str, dict[str, Any]]:
                     f"Role {name!r} field 'stream_idle_timeout_s' must be a finite number in [0, {MAX_TIMEOUT_S}], got {raw_idle!r}."
                 )
             stream_idle_timeout_s = float(raw_idle)
+        raw_max_tok = spec.get("max_tokens")
+        max_tokens: int | None = None
+        if raw_max_tok is not None:
+            if isinstance(raw_max_tok, bool) or not isinstance(raw_max_tok, int) or not (MIN_MAX_TOKENS <= raw_max_tok <= MAX_MAX_TOKENS):
+                raise SystemExit(
+                    f"Role {name!r} field 'max_tokens' must be an integer in [{MIN_MAX_TOKENS}, {MAX_MAX_TOKENS}], got {raw_max_tok!r}."
+                )
+            max_tokens = raw_max_tok
         raw_ext = spec.get("extensions")
         if raw_ext is not None and not isinstance(raw_ext, dict):
             raise SystemExit(f"Role {name!r} field 'extensions' must be a JSON object.")
@@ -158,6 +169,7 @@ def load_roles(path: Path) -> dict[str, dict[str, Any]]:
             "disabled_mcp_servers": disabled_mcps,
             "timeout_s": timeout_s,
             "stream_idle_timeout_s": stream_idle_timeout_s,
+            "max_tokens": max_tokens,
             "extensions": raw_ext,
         }
     return cleaned

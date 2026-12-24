@@ -53,11 +53,33 @@ CODEX_CONFIG_PATH = os.path.expanduser(
     os.environ.get("CODEX_CONFIG_PATH", "~/.codex/config.toml")
 )
 CODEX_DIR = os.path.dirname(CODEX_CONFIG_PATH)
-DEFAULT_ANTHROPIC_MAX_TOKENS = 24576
-DEFAULT_ANTHROPIC_HIGH_MAX_TOKENS = 40960
+MIN_MAX_TOKENS = 256
+MAX_MAX_TOKENS = 131072
 DEFAULT_TIMEOUT_S = 300
 MIN_TIMEOUT_S = 10
 MAX_TIMEOUT_S = 3600
+
+
+def _parse_bounded_int(raw: str | None, default: int, lo: int = 1, hi: int = 32) -> int:
+    try:
+        val = int((raw or "").strip())
+    except ValueError:
+        return default
+    return max(lo, min(val, hi))
+
+
+DEFAULT_ANTHROPIC_MAX_TOKENS = _parse_bounded_int(
+    os.environ.get("BIFROST_ANTHROPIC_MAX_TOKENS"),
+    default=32768,
+    lo=MIN_MAX_TOKENS,
+    hi=MAX_MAX_TOKENS,
+)
+DEFAULT_ANTHROPIC_HIGH_MAX_TOKENS = _parse_bounded_int(
+    os.environ.get("BIFROST_ANTHROPIC_HIGH_MAX_TOKENS"),
+    default=49152,
+    lo=MIN_MAX_TOKENS,
+    hi=MAX_MAX_TOKENS,
+)
 
 
 def _parse_nonneg_float(raw: str | None, default: float = 0.0, hi: float = float(MAX_TIMEOUT_S)) -> float:
@@ -71,14 +93,6 @@ def _parse_nonneg_float(raw: str | None, default: float = 0.0, hi: float = float
 
 
 DEFAULT_STREAM_IDLE_TIMEOUT_S = _parse_nonneg_float(os.environ.get("BIFROST_STREAM_IDLE_TIMEOUT_S"), default=0.0)
-
-
-def _parse_bounded_int(raw: str | None, default: int, lo: int = 1, hi: int = 32) -> int:
-    try:
-        val = int((raw or "").strip())
-    except ValueError:
-        return default
-    return max(lo, min(val, hi))
 
 
 def _parse_max_workers(raw: str | None, default: int = 8) -> int:
@@ -127,7 +141,7 @@ CHAT_PROVIDERS = {
 }
 
 SERVER_NAME = "bifrost-models"
-SERVER_VERSION = "1.9.1"
+SERVER_VERSION = "1.9.2"
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
 MAX_THREADS = 64
 MAX_THREAD_TURNS = 40
@@ -1537,14 +1551,17 @@ def _call_responses(
     return _CallResult(text, f"[{model} | {dur} | {tok}{trunc_tag}]", visible_text=raw_visible, truncated=truncated)
 
 
-def _resolve_role_timeouts(role: str | None, roles_path: str | None = None) -> tuple[int | None, float | None]:
-    """Return optional bounded `(timeout_s, stream_idle_timeout_s)` configured for `role` in roles.json."""
+def _resolve_role_runtime_limits(
+    role: str | None,
+    roles_path: str | None = None,
+) -> tuple[int | None, float | None, int | None]:
+    """Return optional bounded `(timeout_s, stream_idle_timeout_s, max_tokens)` configured for `role` in roles.json."""
     if not role:
-        return None, None
+        return None, None, None
     roles = _load_roles(roles_path, strict=False)
     spec = roles.get(role)
     if not isinstance(spec, dict):
-        return None, None
+        return None, None, None
     t_raw = spec.get("timeout_s")
     role_timeout = (
         int(t_raw)
@@ -1557,7 +1574,18 @@ def _resolve_role_timeouts(role: str | None, roles_path: str | None = None) -> t
         f_val = float(i_raw)
         if math.isfinite(f_val) and 0.0 <= f_val <= float(MAX_TIMEOUT_S):
             role_idle = f_val
-    return role_timeout, role_idle
+    m_raw = spec.get("max_tokens")
+    role_max_tokens = (
+        int(m_raw)
+        if isinstance(m_raw, int) and not isinstance(m_raw, bool) and MIN_MAX_TOKENS <= m_raw <= MAX_MAX_TOKENS
+        else None
+    )
+    return role_timeout, role_idle, role_max_tokens
+
+
+def _resolve_role_timeouts(role: str | None, roles_path: str | None = None) -> tuple[int | None, float | None]:
+    rt, ri, _rm = _resolve_role_runtime_limits(role, roles_path)
+    return rt, ri
 
 
 def _validate_explicit_timeout(raw: Any) -> int | None:
@@ -1565,6 +1593,14 @@ def _validate_explicit_timeout(raw: Any) -> int | None:
         return None
     if isinstance(raw, bool) or not isinstance(raw, int) or not (MIN_TIMEOUT_S <= raw <= MAX_TIMEOUT_S):
         raise ValueError(f"'timeout_s' must be an integer in [{MIN_TIMEOUT_S}, {MAX_TIMEOUT_S}], got {raw!r}.")
+    return raw
+
+
+def _validate_explicit_max_tokens(raw: Any) -> int | None:
+    if raw is None:
+        return None
+    if isinstance(raw, bool) or not isinstance(raw, int) or not (MIN_MAX_TOKENS <= raw <= MAX_MAX_TOKENS):
+        raise ValueError(f"'max_tokens' must be an integer in [{MIN_MAX_TOKENS}, {MAX_MAX_TOKENS}], got {raw!r}.")
     return raw
 
 
@@ -1638,10 +1674,12 @@ def tool_ask_model(args: dict[str, Any]) -> str:
     if not new_msgs:
         raise ValueError("Provide either 'prompt' or a non-empty 'messages' array.")
     images = _load_images(args.get("images"))
-    role_timeout, role_idle = _resolve_role_timeouts(used_role)
+    role_timeout, role_idle, role_max_tokens = _resolve_role_runtime_limits(used_role)
     explicit_timeout = _validate_explicit_timeout(args.get("timeout_s"))
+    explicit_max_tokens = _validate_explicit_max_tokens(args.get("max_tokens"))
     timeout_s = explicit_timeout if explicit_timeout is not None else (role_timeout or DEFAULT_TIMEOUT_S)
     idle_timeout_s = role_idle if role_idle is not None else DEFAULT_STREAM_IDLE_TIMEOUT_S
+    eff_max_tokens = explicit_max_tokens if explicit_max_tokens is not None else role_max_tokens
     thread_id = _validate_thread_id(args.get("thread_id"))
     raw_prefix = args.get("cache_prefix")
     cache_prefix = str(raw_prefix) if raw_prefix is not None and str(raw_prefix).strip() else None
@@ -1674,20 +1712,20 @@ def tool_ask_model(args: dict[str, Any]) -> str:
             queue_ms = int((time.monotonic() - q0) * 1000)
             if proto == "anthropic":
                 res = _call_anthropic(
-                    cand_model, msgs, eff_system, args.get("max_tokens"), args.get("temperature"), timeout_s,
+                    cand_model, msgs, eff_system, eff_max_tokens, args.get("temperature"), timeout_s,
                     role_tag=used_role, reasoning_effort=effort, images=images,
                     cache_prefix=eff_prefix, enable_turn_cache=bool(thread_id),
                     cache_ttl=cache_ttl, queue_ms=queue_ms, idle_timeout_s=idle_timeout_s,
                 )
             elif proto == "chat":
                 res = _call_chat(
-                    cand_model, msgs, eff_system, effort, args.get("max_tokens"), args.get("temperature"), timeout_s,
+                    cand_model, msgs, eff_system, effort, eff_max_tokens, args.get("temperature"), timeout_s,
                     role_tag=used_role, images=images, cache_prefix=eff_prefix, queue_ms=queue_ms,
                     idle_timeout_s=idle_timeout_s,
                 )
             else:
                 res = _call_responses(
-                    cand_model, prompt_arg, msgs, eff_system, effort, args.get("max_tokens"), args.get("temperature"), timeout_s,
+                    cand_model, prompt_arg, msgs, eff_system, effort, eff_max_tokens, args.get("temperature"), timeout_s,
                     role_tag=used_role, images=images, cache_prefix=eff_prefix, queue_ms=queue_ms,
                     idle_timeout_s=idle_timeout_s,
                 )

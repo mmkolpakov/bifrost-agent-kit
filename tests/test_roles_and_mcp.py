@@ -200,12 +200,12 @@ class TestMcpRolesAndAnthropicTruncation(unittest.TestCase):
                 mcp_server._resolve_target(None, "critic", None, str(bad_rp))
 
     def test_anthropic_defaults_effort_forwarding_and_partial_truncation_warning(self) -> None:
-        self.assertEqual(mcp_server.DEFAULT_ANTHROPIC_MAX_TOKENS, 24576)
-        self.assertEqual(mcp_server.DEFAULT_ANTHROPIC_HIGH_MAX_TOKENS, 40960)
+        self.assertEqual(mcp_server.DEFAULT_ANTHROPIC_MAX_TOKENS, 32768)
+        self.assertEqual(mcp_server.DEFAULT_ANTHROPIC_HIGH_MAX_TOKENS, 49152)
         self.assertEqual(mcp_server.DEFAULT_TIMEOUT_S, 300)
         self.assertEqual(mcp_server._default_anthropic_max_tokens("gw-anthropic/claude-haiku-4-5", "high"), 8192)
-        self.assertEqual(mcp_server._default_anthropic_max_tokens("gw-anthropic/claude-fable-5-2", "medium"), 24576)
-        self.assertEqual(mcp_server._default_anthropic_max_tokens("gw-anthropic/claude-opus-5-6", "high"), 40960)
+        self.assertEqual(mcp_server._default_anthropic_max_tokens("gw-anthropic/claude-fable-5-2", "medium"), 32768)
+        self.assertEqual(mcp_server._default_anthropic_max_tokens("gw-anthropic/claude-opus-5-6", "high"), 49152)
         self.assertIsNone(mcp_server._anthropic_effort("gw-anthropic/claude-haiku-5-5", "high"))
         self.assertIsNone(mcp_server._anthropic_effort("gw-anthropic/claude-opus-5-6", "none"))
         self.assertEqual(mcp_server._anthropic_effort("gw-anthropic/claude-opus-5-6", "minimal"), "low")
@@ -231,7 +231,7 @@ class TestMcpRolesAndAnthropicTruncation(unittest.TestCase):
                 reasoning_effort="medium",
             )
             sent_payload = m_http.call_args.kwargs["body"]
-            self.assertEqual(sent_payload["max_tokens"], 24576)
+            self.assertEqual(sent_payload["max_tokens"], 32768)
             self.assertEqual(sent_payload["output_config"], {"effort": "medium"})
             self.assertIn("Partial answer cut", text)
             self.assertIn("stop_reason='max_tokens'", text)
@@ -1665,6 +1665,7 @@ class TestMegaSessionTimeoutsAndQuorum(unittest.TestCase):
                                 "reasoning_effort": "medium",
                                 "timeout_s": 420,
                                 "stream_idle_timeout_s": 0,
+                                "max_tokens": 36864,
                                 "fallback_models": ["gw-fb/backup-arch"],
                             }
                         },
@@ -1675,6 +1676,7 @@ class TestMegaSessionTimeoutsAndQuorum(unittest.TestCase):
             loaded = sync_roles.load_roles(rp)
             self.assertEqual(loaded["architect"]["timeout_s"], 420)
             self.assertEqual(loaded["architect"]["stream_idle_timeout_s"], 0.0)
+            self.assertEqual(loaded["architect"]["max_tokens"], 36864)
 
             # Invalid bool / out-of-range rejected by Zero Dead JSON validator
             bad_rp = Path(tmp) / "bad_roles.json"
@@ -1684,12 +1686,19 @@ class TestMegaSessionTimeoutsAndQuorum(unittest.TestCase):
             )
             with self.assertRaises(SystemExit):
                 sync_roles.load_roles(bad_rp)
+            bad_mt = Path(tmp) / "bad_max_tok.json"
+            bad_mt.write_text(
+                json.dumps({"schema_version": 1, "roles": {"architect": {"model": "gw/a", "max_tokens": 100}}}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(SystemExit):
+                sync_roles.load_roles(bad_mt)
 
-            # Runtime consumes role timeout_s + falls back on pre-first-byte TimeoutError
-            seen: list[tuple[str, int, float]] = []
+            # Runtime consumes role timeout_s + max_tokens + falls back on pre-first-byte TimeoutError
+            seen: list[tuple[str, int, float, int | None]] = []
 
             def timeout_then_ok(_method, _url, body=None, timeout_s=0, idle_timeout_s=0.0, **_kw):
-                seen.append((body["model"], timeout_s, idle_timeout_s))
+                seen.append((body["model"], timeout_s, idle_timeout_s, body.get("max_output_tokens")))
                 if body["model"] == "gw/primary-arch":
                     raise TimeoutError("Timed out while waiting for streamed response")
                 return {"status": "completed", "output_text": "fallback ok", "usage": {"input_tokens": 10, "output_tokens": 4}}
@@ -1700,7 +1709,7 @@ class TestMegaSessionTimeoutsAndQuorum(unittest.TestCase):
                 mock.patch.dict(mcp_server._BREAKER_STATE, {}, clear=True),
             ):
                 out = mcp_server.tool_ask_model({"role": "architect", "prompt": "check"})
-            self.assertEqual(seen, [("gw/primary-arch", 420, 0.0), ("gw-fb/backup-arch", 420, 0.0)])
+            self.assertEqual(seen, [("gw/primary-arch", 420, 0.0, 36864), ("gw-fb/backup-arch", 420, 0.0, 36864)])
             self.assertIn("fallback ok", out)
             self.assertIn("[fallback: gw/primary-arch -> gw-fb/backup-arch]", out)
 
@@ -1744,6 +1753,10 @@ class TestMegaSessionTimeoutsAndQuorum(unittest.TestCase):
             mcp_server.tool_ask_model({"model": "gw/a", "prompt": "hi", "timeout_s": True})
         with self.assertRaises(ValueError):
             mcp_server.tool_ask_model({"model": "gw/a", "prompt": "hi", "timeout_s": -5})
+        with self.assertRaises(ValueError):
+            mcp_server.tool_ask_model({"model": "gw/a", "prompt": "hi", "max_tokens": True})
+        with self.assertRaises(ValueError):
+            mcp_server.tool_ask_model({"model": "gw/a", "prompt": "hi", "max_tokens": 128})
 
 
 if __name__ == "__main__":

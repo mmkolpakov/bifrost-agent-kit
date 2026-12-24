@@ -2,6 +2,10 @@
 
 All notable changes to `bifrost-agent-kit` are documented in this file.
 
+## [1.9.2] - 2026-12-24
+
+- **Config-as-data `max_tokens` per role (`roles.json` + `bifrost-mcp-server.py` + `sync-roles.py`):** added optional validated `max_tokens` (`[256, 131072]`) in `roles.json` (Zero Dead JSON), strict explicit `max_tokens` validation, and raised Anthropic defaults to `32768` / `49152` (configurable via `BIFROST_ANTHROPIC_MAX_TOKENS` / `BIFROST_ANTHROPIC_HIGH_MAX_TOKENS`) to eliminate extended-thinking truncations on `effort=medium`.
+
 ## [1.9.1] - 2026-12-24
 
 - **Data-driven SSE stream idle timeout (`bifrost-mcp-server.py`):** removed the hardcoded `120.0s` per-line socket cap in `_read_streaming_response` (which previously severed silent-thinking reasoning streams before `timeout_s` expired without triggering fallback). Idle timeout is now driven by `BIFROST_STREAM_IDLE_TIMEOUT_S` (default `0`, i.e., full remaining `timeout_s`) or per-role `stream_idle_timeout_s` / `timeout_s` in `roles.json` (validated under Zero Dead JSON in `sync-roles.py`).

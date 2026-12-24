@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "description": "Abstract role-to-model mapping (Layer 3, Zero Dead JSON). Every core field is actively consumed at runtime (model, family, reasoning_effort, fallback_models, disabled_mcp_servers, timeout_s, stream_idle_timeout_s). Place custom team metadata under optional 'extensions'. Keep distinct families across worker, critic, and prover.",
+  "description": "Abstract role-to-model mapping (Layer 3, Zero Dead JSON). Every core field is actively consumed at runtime (model, family, reasoning_effort, fallback_models, disabled_mcp_servers, timeout_s, stream_idle_timeout_s, max_tokens). Place custom team metadata under optional 'extensions'. Keep distinct families across worker, critic, and prover.",
   "roles": {
     "scout": {
       "model": "openai-fast/replace-with-fast-triage-model",
