@@ -10,14 +10,16 @@ cooldown (or clear immediately on a successful active/passive signal).
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as dt
+import fcntl
 import json
 import os
 import sqlite3
 import sys
 import tempfile
 import time
-from typing import Any
+from typing import Any, Iterator
 
 DEFAULT_HEALTH_PATH = os.path.expanduser(
     os.environ.get("BIFROST_HEALTH_PATH", "~/.cache/bifrost/health.json")
@@ -53,10 +55,32 @@ def classify_error(http_status: int, message: str = "") -> str:
     return "transient_5xx"
 
 
-def compute_cooldown(reason_class: str, consecutive_failures: int) -> int:
-    ladder = BACKOFF_LADDERS.get(reason_class, BACKOFF_LADDERS["transient_5xx"])
-    idx = max(0, min(consecutive_failures - 1, len(ladder) - 1))
-    return ladder[idx]
+def compute_cooldown(
+    reason_class: str,
+    consecutive_failures: int,
+    ladder: tuple[int, ...] | None = None,
+) -> int:
+    use_ladder = ladder or BACKOFF_LADDERS.get(reason_class, BACKOFF_LADDERS["transient_5xx"])
+    idx = max(0, min(consecutive_failures - 1, len(use_ladder) - 1))
+    return use_ladder[idx]
+
+
+@contextlib.contextmanager
+def _health_lock(path: str = DEFAULT_HEALTH_PATH) -> Iterator[None]:
+    """Serialize cross-process read-modify-write updates to health.json via flock."""
+    resolved = os.path.abspath(os.path.expanduser(path))
+    parent = os.path.dirname(resolved)
+    os.makedirs(parent, exist_ok=True)
+    lock_path = os.path.join(parent, f".{os.path.basename(resolved)}.lock")
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
 
 
 def load_health(path: str = DEFAULT_HEALTH_PATH) -> dict[str, Any]:
@@ -115,6 +139,8 @@ def record_result(
     message: str = "",
     source: str = "active",
     now_ts: float | None = None,
+    min_failures_to_degrade: int = 1,
+    cooldown_ladder: tuple[int, ...] | None = None,
 ) -> dict[str, Any]:
     now = time.time() if now_ts is None else now_ts
     entries = store.setdefault("entries", {})
@@ -136,21 +162,67 @@ def record_result(
     else:
         reason = classify_error(http_status, message)
         fails = int(prev.get("consecutive_failures") or 0) + 1
-        ttl = compute_cooldown(reason, fails)
-        rec = {
-            "status": "degraded",
-            "reason_class": reason,
-            "http_status": http_status,
-            "consecutive_failures": fails,
-            "last_checked_at": int(now),
-            "last_success_at": prev.get("last_success_at"),
-            "next_probe_at": int(now + ttl),
-            "ttl_seconds": ttl,
-            "source": source,
-            "detail": (message or "")[:120],
-        }
+        threshold = max(1, int(min_failures_to_degrade))
+        if fails < threshold:
+            rec = {
+                "status": "ok" if prev.get("status") == "ok" else "unknown",
+                "reason_class": reason,
+                "http_status": http_status,
+                "consecutive_failures": fails,
+                "last_checked_at": int(now),
+                "last_success_at": prev.get("last_success_at"),
+                "next_probe_at": int(now),
+                "ttl_seconds": 0,
+                "source": source,
+                "detail": (message or "")[:120],
+            }
+        else:
+            step = fails - threshold + 1
+            ttl = compute_cooldown(reason, step, ladder=cooldown_ladder)
+            rec = {
+                "status": "degraded",
+                "reason_class": reason,
+                "http_status": http_status,
+                "consecutive_failures": fails,
+                "last_checked_at": int(now),
+                "last_success_at": prev.get("last_success_at"),
+                "next_probe_at": int(now + ttl),
+                "ttl_seconds": ttl,
+                "source": source,
+                "detail": (message or "")[:120],
+            }
     entries[slug] = rec
     return rec
+
+
+def update_health_entry(
+    slug: str,
+    *,
+    ok: bool,
+    http_status: int = 200,
+    message: str = "",
+    source: str = "runtime",
+    path: str = DEFAULT_HEALTH_PATH,
+    now_ts: float | None = None,
+    min_failures_to_degrade: int = 2,
+    cooldown_ladder: tuple[int, ...] | None = (60, 180, 300),
+) -> dict[str, Any]:
+    """Process-safe locked read-modify-write update of a single model entry in health.json."""
+    with _health_lock(path):
+        store = load_health(path)
+        rec = record_result(
+            store,
+            slug,
+            ok=ok,
+            http_status=http_status,
+            message=message,
+            source=source,
+            now_ts=now_ts,
+            min_failures_to_degrade=min_failures_to_degrade,
+            cooldown_ladder=cooldown_ladder,
+        )
+        save_health(store, path)
+        return rec
 
 
 def effective_status(entry: dict[str, Any] | None, now_ts: float | None = None) -> tuple[str, str]:
@@ -262,23 +334,27 @@ def main() -> int:
     store = load_health(args.health)
 
     if args.cmd == "ingest-logs":
-        n = ingest_from_logs(
-            store, args.logs_db, lookback_hours=args.hours, min_consecutive_errors=args.min_errors
-        )
-        save_health(store, args.health)
+        with _health_lock(args.health):
+            store = load_health(args.health)
+            n = ingest_from_logs(
+                store, args.logs_db, lookback_hours=args.hours, min_consecutive_errors=args.min_errors
+            )
+            save_health(store, args.health)
         print(f"Updated {n} model health record(s) from {args.logs_db} -> {args.health}")
         return 0
 
     if args.cmd == "clear":
-        entries = store.get("entries", {})
-        if not args.prefix:
-            removed = len(entries)
-            store["entries"] = {}
-        else:
-            keep = {k: v for k, v in entries.items() if not k.startswith(args.prefix)}
-            removed = len(entries) - len(keep)
-            store["entries"] = keep
-        save_health(store, args.health)
+        with _health_lock(args.health):
+            store = load_health(args.health)
+            entries = store.get("entries", {})
+            if not args.prefix:
+                removed = len(entries)
+                store["entries"] = {}
+            else:
+                keep = {k: v for k, v in entries.items() if not k.startswith(args.prefix)}
+                removed = len(entries) - len(keep)
+                store["entries"] = keep
+            save_health(store, args.health)
         print(f"Cleared {removed} health record(s) from {args.health}")
         return 0
 

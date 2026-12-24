@@ -6,10 +6,10 @@ Everything in this document is optional. You can use the local Bifrost gateway a
 
 Instead of hardcoding model IDs inside prompts and scripts, `~/.config/bifrost/roles.json` (`schema_version: 1`) maps abstract roles (`scout`, `worker`, `critic`, `auditor`, `architect`, `editor`, `prover`) to current routed models and optional `fallback_models`. Start from [examples/roles/roles.example.json](../examples/roles/roles.example.json).
 
-- **Codex profiles:** run `bifrost-sync-roles` to generate standalone `~/.codex/<role>.config.toml` profiles (`codex exec -p worker`; pass `--legacy-inline` for older Codex builds).
+- **Codex profiles:** run `bifrost-sync-roles` to generate standalone `~/.codex/<role>.config.toml` profiles (`codex exec -p worker`; pass `--legacy-inline` for older Codex builds). Roles may specify `disabled_mcp_servers: [...]` to disable noisy global MCP servers inside headless worker profiles.
 - **Headless scripts and CI:** run `bifrost-resolve-role <role>` (or pipe JSON on stdin) to print `{schema_version, role, model, family, reasoning_effort, protocol, base_url}` with exit code `0` on success or `2` on invalid role.
-- **MCP calls:** pass `role="critic"` (or any configured role) to `ask_model` in `bifrost-mcp-server`, with automatic runtime fallback through `fallback_models` on transient `402`/`429`/`5xx` errors.
-- **Observability:** run `bifrost-roles-bench` for a read-only `logs.db` report by role (tagged and inferred) plus Top Tools usage and grounding ratios.
+- **MCP calls:** pass `role="critic"` (or any configured role) to `ask_model` in `bifrost-mcp-server`, with automatic per-provider concurrency limiting, bounded runtime circuit-breaker failover through `fallback_models` on transient `429`/`5xx`/timeout errors, and optional `cache_ttl="1h"` for multi-round Anthropic reviews.
+- **Observability:** run `bifrost-roles-bench` for a read-only `logs.db` report by role (tagged and inferred) plus Top Tools usage and grounding ratios, and `bifrost-doctor` (`--slo-hours 24`, `--strict-slo`) for 24h error/499/p95/cache SLO diagnostics.
 
 ## Shared skills (`ai-skills-sync`)
 

@@ -6,6 +6,7 @@ import importlib.util
 import json
 import os
 import tempfile
+import time
 try:
     import tomllib  # Python 3.11+
 except ModuleNotFoundError:  # pragma: no cover - Python 3.10 fallback
@@ -27,6 +28,8 @@ def _load(name: str, filename: str):
 
 sync_roles = _load("sync_roles", "sync-roles.py")
 mcp_server = _load("bifrost_mcp_server", "bifrost-mcp-server.py")
+# Never touch host ~/.cache/bifrost/health.json during unit tests unless explicitly patched.
+mcp_server.BIFROST_HEALTH_PATH = ""
 roles_bench = _load("roles_bench", "roles-bench.py")
 
 
@@ -633,7 +636,11 @@ class TestMcpRolesAndAnthropicTruncation(unittest.TestCase):
             })
             b1 = m1.call_args.kwargs["body"]
             self.assertIsInstance(b1["system"], list)
-            self.assertEqual(b1["system"][-1]["cache_control"], {"type": "ephemeral"})
+            # F1: static cache_prefix is placed FIRST (index 0) before dynamic system prompt
+            self.assertEqual(b1["system"][0]["text"], "BIG STATIC SPEC " * 50)
+            self.assertEqual(b1["system"][0]["cache_control"], {"type": "ephemeral"})
+            self.assertEqual(b1["system"][1]["text"], "Be terse.")
+            self.assertNotIn("cache_control", b1["system"][1])
             self.assertIn("[thread=review-1 turns=1]", out1)
             self.assertIn("cache_w=12000", out1)
 
@@ -646,7 +653,7 @@ class TestMcpRolesAndAnthropicTruncation(unittest.TestCase):
             })
             b2 = m2.call_args.kwargs["body"]
             self.assertIsInstance(b2["system"], list)
-            self.assertEqual(b2["system"][-1]["text"], "BIG STATIC SPEC " * 50)
+            self.assertEqual(b2["system"][0]["text"], "BIG STATIC SPEC " * 50)
             self.assertEqual(len(b2["messages"]), 3)
             # Prior assistant turn (index -2) gets ephemeral cache breakpoint
             self.assertEqual(b2["messages"][-2]["content"][0]["cache_control"], {"type": "ephemeral"})
@@ -738,6 +745,7 @@ class TestMcpRolesAndAnthropicTruncation(unittest.TestCase):
             with (
                 mock.patch.object(mcp_server, "BIFROST_ROLES_PATH", str(rp)),
                 mock.patch.object(mcp_server, "_http_json", side_effect=fail_525_then_ok),
+                mock.patch.dict(mcp_server._BREAKER_STATE, {}, clear=True),
             ):
                 out = mcp_server.tool_ask_model({"role": "critic", "prompt": "check"})
             self.assertEqual(seen_models, ["gw/primary-critic", "gw-backup/backup-critic"])
@@ -754,6 +762,7 @@ class TestMcpRolesAndAnthropicTruncation(unittest.TestCase):
             with (
                 mock.patch.object(mcp_server, "BIFROST_ROLES_PATH", str(rp)),
                 mock.patch.object(mcp_server, "_http_json", side_effect=fail_400),
+                mock.patch.dict(mcp_server._BREAKER_STATE, {}, clear=True),
             ):
                 with self.assertRaises(RuntimeError):
                     mcp_server.tool_ask_model({"role": "critic", "prompt": "check"})
@@ -963,15 +972,177 @@ class TestRolesBenchAndObservability(unittest.TestCase):
             self.assertIn("[thread=t-warn-quote turns=1]", out)
 
         def fake_trunc(model, *args, **kwargs):
-            return "partial...", "[gw/m | 10ms | in=10/cached=0/out=100 | truncated]"
+            return (
+                "partial answer...\n\n[WARNING: response incomplete (status='incomplete'); raise it.]",
+                "[gw/m | 10ms | in=10/cached=0/out=100 | truncated]",
+            )
 
         with mock.patch.object(mcp_server, "_call_responses", side_effect=fake_trunc):
             out2 = mcp_server.tool_ask_model(
                 {"model": "gw/m", "thread_id": "t-warn-quote", "prompt": "next"}
             )
-            self.assertNotIn("[thread=t-warn-quote", out2)
+            # F2: truncated turns still commit to thread_id (preserving pinned context & continuity)
+            self.assertIn("[thread=t-warn-quote turns=2 truncated=true]", out2)
+            hist = mcp_server._THREADS[("t-warn-quote", "gw/m")]["history"]
+            self.assertIn("partial answer...", hist[-1]["content"])
+            self.assertIn("[TRUNCATED: output budget exhausted]", hist[-1]["content"])
+            self.assertNotIn("[WARNING:", hist[-1]["content"])
 
-        # 2) format_observability_report works on older logs.db missing cached_read_tokens / stop_reason / user_agent
+    def test_f1_cache_ttl_1h_and_unwritten_diagnostic(self) -> None:
+        fake_miss = {
+            "content": [{"type": "text", "text": "ok"}],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 500, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0, "output_tokens": 12},
+        }
+        with mock.patch.object(mcp_server, "_http_json", return_value=fake_miss) as m:
+            out = mcp_server.tool_ask_model({
+                "model": "gw-anthropic/claude-opus-5-6",
+                "cache_prefix": "short prefix",
+                "cache_ttl": "1h",
+                "system": "dynamic system",
+                "prompt": "hi",
+            })
+            body = m.call_args.kwargs["body"]
+            self.assertEqual(body["system"][0]["text"], "short prefix")
+            self.assertEqual(body["system"][0]["cache_control"], {"type": "ephemeral", "ttl": "1h"})
+            self.assertEqual(body["system"][1]["text"], "dynamic system")
+            self.assertIn("cache=unwritten", out)
+
+        with self.assertRaises(ValueError):
+            mcp_server.tool_ask_model({
+                "model": "gw-anthropic/claude-opus-5-6",
+                "cache_ttl": "24h",
+                "prompt": "hi",
+            })
+
+    def test_f3_disabled_mcp_servers_and_codex_profile_routing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rp = root / "roles.json"
+            rp.write_text(
+                json.dumps({
+                    "schema_version": 1,
+                    "roles": {
+                        "worker": {
+                            "model": "gw/fast-worker",
+                            "family": "fam-w",
+                            "reasoning_effort": "high",
+                            "disabled_mcp_servers": ["exa", "chrome-devtools", "corp.internal"],
+                        }
+                    },
+                }),
+                encoding="utf-8",
+            )
+            roles = sync_roles.load_roles(rp)
+            self.assertEqual(roles["worker"]["disabled_mcp_servers"], ["exa", "chrome-devtools", "corp.internal"])
+            rendered = sync_roles.render_profile_file("worker", roles["worker"])
+            self.assertIn('[mcp_servers.exa]\nenabled = false', rendered)
+            self.assertIn('[mcp_servers.chrome-devtools]\nenabled = false', rendered)
+            self.assertIn('[mcp_servers."corp.internal"]\nenabled = false', rendered)
+
+            # Sync profile file and verify tool_run_codex_task invokes `codex exec -p worker`
+            sync_roles.sync_profile_files(roles, root)
+            fake_bin = root / "codex"
+            fake_bin.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+            fake_bin.chmod(0o755)
+            fake_proc = mock.Mock(returncode=0, stdout="done", stderr="")
+            with (
+                mock.patch.object(mcp_server, "BIFROST_ROLES_PATH", str(rp)),
+                mock.patch.object(mcp_server, "CODEX_DIR", str(root)),
+                mock.patch.object(mcp_server, "CODEX_BIN", str(fake_bin)),
+                mock.patch.object(mcp_server.subprocess, "run", return_value=fake_proc) as mrun,
+            ):
+                res = mcp_server.tool_run_codex_task({"role": "worker", "prompt": "fix bug", "workdir": str(root)})
+                self.assertIn("exit_code=0", res)
+                cmd = mrun.call_args.args[0]
+                self.assertIn("-p", cmd)
+                self.assertIn("worker", cmd)
+                self.assertNotIn("-m", cmd)
+                # Explicit reasoning_effort override still forwards -c
+                mcp_server.tool_run_codex_task(
+                    {"role": "worker", "prompt": "fix bug", "workdir": str(root), "reasoning_effort": "low"}
+                )
+                cmd2 = mrun.call_args.args[0]
+                self.assertIn('model_reasoning_effort="low"', cmd2)
+
+    def test_runtime_circuit_breaker_skips_degraded_primary_respects_pinning_and_all_degraded(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rp = root / "roles.json"
+            hp = root / "health.json"
+            rp.write_text(
+                json.dumps({
+                    "schema_version": 1,
+                    "roles": {
+                        "architect": {
+                            "model": "gw/primary-arch",
+                            "family": "openai",
+                            "fallback_models": ["gw2/backup-arch"],
+                        }
+                    },
+                }),
+                encoding="utf-8",
+            )
+            with (
+                mock.patch.object(mcp_server, "BIFROST_ROLES_PATH", str(rp)),
+                mock.patch.object(mcp_server, "BIFROST_HEALTH_PATH", str(hp)),
+                mock.patch.dict(mcp_server._BREAKER_STATE, {}, clear=True),
+            ):
+                # 2 consecutive transient 502s trip circuit breaker on primary
+                mcp_server._record_model_outcome("gw/primary-arch", ok=False, exc=RuntimeError("HTTP 502 bad gateway"))
+                self.assertFalse(mcp_server._is_model_degraded("gw/primary-arch"))
+                mcp_server._record_model_outcome("gw/primary-arch", ok=False, exc=RuntimeError("HTTP 502 bad gateway"))
+                self.assertTrue(mcp_server._is_model_degraded("gw/primary-arch"))
+
+                # New stateless call skips degraded primary and goes straight to healthy fallback
+                called: list[str] = []
+
+                def fake_resp(model, *args, **kwargs):
+                    called.append(model)
+                    return "backup ok", f"[{model} | 10ms]"
+
+                with mock.patch.object(mcp_server, "_call_responses", side_effect=fake_resp):
+                    out = mcp_server.tool_ask_model({"role": "architect", "prompt": "check"})
+                self.assertEqual(called, ["gw2/backup-arch"])
+                self.assertIn("[fallback: gw/primary-arch -> gw2/backup-arch]", out)
+
+                # All-degraded guard: never fail closed when both primary and fallback are degraded
+                mcp_server._record_model_outcome("gw2/backup-arch", ok=False, exc=RuntimeError("HTTP 503 down"))
+                mcp_server._record_model_outcome("gw2/backup-arch", ok=False, exc=RuntimeError("HTTP 503 down"))
+                self.assertEqual(
+                    mcp_server._order_candidates_for_call(["gw/primary-arch", "gw2/backup-arch"], pinned_primary=False),
+                    ["gw/primary-arch", "gw2/backup-arch"],
+                )
+
+                # Thread-pinning guard: warm thread keeps primary first even if degraded
+                self.assertEqual(
+                    mcp_server._order_candidates_for_call(["gw/primary-arch", "gw2/backup-arch"], pinned_primary=True),
+                    ["gw/primary-arch", "gw2/backup-arch"],
+                )
+
+                # Success clears degradation immediately (even if stale disk health.json couldn't be rewritten)
+                mcp_server._record_model_outcome("gw/primary-arch", ok=True)
+                self.assertFalse(mcp_server._is_model_degraded("gw/primary-arch"))
+                # Simulate stale older degraded file entry after local recovery -> local recovery wins
+                stale_ts = time.time() - 30.0
+                hp.write_text(
+                    json.dumps({
+                        "schema_version": 1,
+                        "entries": {
+                            "gw/primary-arch": {
+                                "status": "degraded",
+                                "reason_class": "transient_5xx",
+                                "last_checked_at": int(stale_ts),
+                                "next_probe_at": int(time.time() + 120),
+                            }
+                        },
+                    }),
+                    encoding="utf-8",
+                )
+                self.assertFalse(mcp_server._is_model_degraded("gw/primary-arch"))
+
+    def test_old_logs_schema_and_direct_hint(self) -> None:
+        # format_observability_report works on older logs.db missing cached_read_tokens / stop_reason / user_agent
         import sqlite3
         with tempfile.TemporaryDirectory() as tmp:
             db = Path(tmp) / "old_logs.db"

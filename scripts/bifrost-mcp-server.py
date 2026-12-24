@@ -6,6 +6,7 @@ from __future__ import annotations
 import base64
 from collections import OrderedDict
 import concurrent.futures
+import importlib.util
 import json
 import os
 import re
@@ -42,20 +43,55 @@ BIFROST_POLICY_PATH = os.path.expanduser(
 BIFROST_ROLES_PATH = os.path.expanduser(
     os.environ.get("BIFROST_ROLES_PATH", os.path.join(BIFROST_DIR, "roles.json"))
 )
+BIFROST_HEALTH_PATH = os.path.expanduser(
+    os.environ.get("BIFROST_HEALTH_PATH", "~/.cache/bifrost/health.json")
+)
+CODEX_CONFIG_PATH = os.path.expanduser(
+    os.environ.get("CODEX_CONFIG_PATH", "~/.codex/config.toml")
+)
+CODEX_DIR = os.path.dirname(CODEX_CONFIG_PATH)
 DEFAULT_ANTHROPIC_MAX_TOKENS = 24576
 DEFAULT_ANTHROPIC_HIGH_MAX_TOKENS = 40960
 DEFAULT_TIMEOUT_S = 300
 
 
-def _parse_max_workers(raw: str | None, default: int = 8) -> int:
+def _parse_bounded_int(raw: str | None, default: int, lo: int = 1, hi: int = 32) -> int:
     try:
         val = int((raw or "").strip())
     except ValueError:
         return default
-    return max(2, min(val, 32))
+    return max(lo, min(val, hi))
+
+
+def _parse_max_workers(raw: str | None, default: int = 8) -> int:
+    return _parse_bounded_int(raw, default=default, lo=2, hi=32)
+
+
+def _parse_provider_limits(raw: str | None) -> dict[str, int]:
+    out: dict[str, int] = {}
+    for part in (raw or "").split(","):
+        if "=" not in part:
+            continue
+        k, v = part.split("=", 1)
+        prov = k.strip().lower()
+        if not prov:
+            continue
+        try:
+            lim = int(v.strip())
+        except ValueError:
+            continue
+        if lim >= 1:
+            out[prov] = min(lim, 32)
+    return out
 
 
 MAX_CONCURRENT_REQUESTS = _parse_max_workers(os.environ.get("BIFROST_MCP_MAX_WORKERS"))
+DEFAULT_PROVIDER_CONCURRENCY = _parse_bounded_int(
+    os.environ.get("BIFROST_PROVIDER_CONCURRENCY"), default=4, lo=1, hi=32
+)
+PROVIDER_CONCURRENCY_LIMITS = _parse_provider_limits(os.environ.get("BIFROST_PROVIDER_LIMITS"))
+BREAKER_FAIL_THRESHOLD = 2
+BREAKER_COOLDOWNS = (60, 180, 300)
 MAX_IMAGES_PER_CALL = 8
 MAX_IMAGE_BYTES = 10 * 1024 * 1024
 MAX_TOTAL_IMAGE_BYTES = 25 * 1024 * 1024
@@ -73,12 +109,15 @@ CHAT_PROVIDERS = {
 }
 
 SERVER_NAME = "bifrost-models"
-SERVER_VERSION = "1.7.1"
+SERVER_VERSION = "1.7.2"
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
 MAX_THREADS = 64
 MAX_THREAD_TURNS = 40
 _THREAD_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
 _TRANSIENT_HTTP_RE = re.compile(r"\bHTTP (429|500|502|503|504|520|522|524|525|529)\b")
+_HTTP_STATUS_RE = re.compile(r"\bHTTP (\d{3})\b")
+_WARNING_SUFFIX_RE = re.compile(r"\n*\[\s*WARNING:[^\]]*\]\s*$")
+_THINKING_ONLY_RE = re.compile(r"^\(only thinking tokens before stop_reason=.*?\)\s*", re.DOTALL)
 
 DEFAULT_SERVER_INSTRUCTIONS = (
     f"Local stdio MCP bridge to Bifrost ({BIFROST_BASE_URL}). "
@@ -95,6 +134,139 @@ _DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 _THREADS_LOCK = threading.Lock()
 _THREADS: OrderedDict[tuple[str, str], dict[str, Any]] = OrderedDict()
 _THREAD_LOCK_STRIPES = tuple(threading.Lock() for _ in range(MAX_THREADS))
+_PROVIDER_SEMS_LOCK = threading.Lock()
+_PROVIDER_SEMS: dict[str, threading.BoundedSemaphore] = {}
+_BREAKER_LOCK = threading.Lock()
+_BREAKER_STATE: dict[str, dict[str, Any]] = {}
+
+
+def _load_health_module() -> Any | None:
+    here = os.path.dirname(os.path.abspath(__file__))
+    cand = os.path.join(here, "bifrost_health.py")
+    if not os.path.isfile(cand):
+        return None
+    try:
+        spec = importlib.util.spec_from_file_location("_bifrost_health_runtime", cand)
+        if spec and spec.loader:
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            return mod
+    except Exception:
+        return None
+    return None
+
+
+_HEALTH_MOD = _load_health_module()
+
+
+def _get_provider_semaphore(model: str) -> threading.BoundedSemaphore:
+    prov = model.split("/", 1)[0].strip().lower() if "/" in model else "_default"
+    with _PROVIDER_SEMS_LOCK:
+        sem = _PROVIDER_SEMS.get(prov)
+        if sem is None:
+            limit = PROVIDER_CONCURRENCY_LIMITS.get(prov, DEFAULT_PROVIDER_CONCURRENCY)
+            sem = threading.BoundedSemaphore(limit)
+            _PROVIDER_SEMS[prov] = sem
+        return sem
+
+
+def _extract_http_status(exc: Exception) -> int:
+    if isinstance(exc, (TimeoutError, socket.timeout)):
+        return 504
+    m = _HTTP_STATUS_RE.search(str(exc))
+    if m:
+        return int(m.group(1))
+    m2 = re.search(r'"status_code"\s*:\s*(\d{3})', str(exc))
+    if m2:
+        return int(m2.group(1))
+    return 503
+
+
+def _is_model_degraded(slug: str, now_ts: float | None = None) -> bool:
+    now = time.time() if now_ts is None else now_ts
+    mem_last_ok = 0.0
+    with _BREAKER_LOCK:
+        st = _BREAKER_STATE.get(slug)
+        if st is not None:
+            if float(st.get("degraded_until") or 0.0) > now:
+                return True
+            if st.get("degraded_until"):
+                st["degraded_until"] = 0.0
+            mem_last_ok = float(st.get("last_ok_at") or 0.0)
+    if _HEALTH_MOD is not None and os.path.isfile(BIFROST_HEALTH_PATH):
+        try:
+            store = _HEALTH_MOD.load_health(BIFROST_HEALTH_PATH)
+            rec = (store.get("entries") or {}).get(slug)
+            if isinstance(rec, dict) and mem_last_ok > 0.0 and float(rec.get("last_checked_at") or 0.0) <= mem_last_ok:
+                return False
+            eff, _ = _HEALTH_MOD.effective_status(rec, now_ts=now)
+            return eff == "degraded"
+        except Exception:
+            return False
+    return False
+
+
+def _record_model_outcome(slug: str, *, ok: bool, exc: Exception | None = None, now_ts: float | None = None) -> None:
+    now = time.time() if now_ts is None else now_ts
+    if ok:
+        with _BREAKER_LOCK:
+            _BREAKER_STATE[slug] = {"fails": 0, "degraded_until": 0.0, "last_ok_at": now}
+        if _HEALTH_MOD is not None and BIFROST_HEALTH_PATH:
+            try:
+                _HEALTH_MOD.update_health_entry(
+                    slug,
+                    ok=True,
+                    http_status=200,
+                    source="runtime",
+                    path=BIFROST_HEALTH_PATH,
+                    now_ts=now,
+                )
+            except Exception:
+                pass
+        return
+
+    if exc is None or not _is_transient_fallback_error(exc):
+        return
+    http_code = _extract_http_status(exc)
+    with _BREAKER_LOCK:
+        prev = _BREAKER_STATE.get(slug) or {}
+        fails = int(prev.get("fails") or 0) + 1
+        until = 0.0
+        if fails >= BREAKER_FAIL_THRESHOLD:
+            idx = min(fails - BREAKER_FAIL_THRESHOLD, len(BREAKER_COOLDOWNS) - 1)
+            until = now + BREAKER_COOLDOWNS[idx]
+        _BREAKER_STATE[slug] = {"fails": fails, "degraded_until": until}
+    if _HEALTH_MOD is not None and BIFROST_HEALTH_PATH:
+        try:
+            _HEALTH_MOD.update_health_entry(
+                slug,
+                ok=False,
+                http_status=http_code,
+                message=str(exc)[:120],
+                source="runtime",
+                path=BIFROST_HEALTH_PATH,
+                now_ts=now,
+                min_failures_to_degrade=BREAKER_FAIL_THRESHOLD,
+                cooldown_ladder=BREAKER_COOLDOWNS,
+            )
+        except Exception:
+            pass
+
+
+def _order_candidates_for_call(candidates: list[str], *, pinned_primary: bool) -> list[str]:
+    """Skip degraded primaries when healthy fallbacks exist, without breaking pinned threads or failing closed."""
+    if len(candidates) <= 1 or pinned_primary:
+        return list(candidates)
+    healthy: list[str] = []
+    degraded: list[str] = []
+    for c in candidates:
+        if _is_model_degraded(c):
+            degraded.append(c)
+        else:
+            healthy.append(c)
+    if not healthy:
+        return list(candidates)
+    return healthy + degraded
 
 
 def _get_thread_key_lock(thread_id: str, model: str) -> threading.Lock:
@@ -140,6 +312,12 @@ TOOLS: list[dict[str, Any]] = [
                     "type": "string",
                     "description": "Optional large static context (spec, codebase pack, World Grounding Pack) placed static-first with Anthropic cache_control breakpoints so repeated/long-context calls hit prompt cache instead of cold prefill.",
                 },
+                "cache_ttl": {
+                    "type": "string",
+                    "enum": ["5m", "1h"],
+                    "default": "5m",
+                    "description": "Anthropic ephemeral cache TTL ('5m' default; use '1h' when multi-round review turns span >5 minutes of edits).",
+                },
                 "thread_id": {
                     "type": "string",
                     "description": "Optional session thread ID (1-64 chars of [A-Za-z0-9_.:-]) to persist multi-turn history and pinned cache_prefix in memory across follow-up calls.",
@@ -176,6 +354,12 @@ TOOLS: list[dict[str, Any]] = [
                 "cache_prefix": {
                     "type": "string",
                     "description": "Optional static-first context pinned with prompt caching across all compared models.",
+                },
+                "cache_ttl": {
+                    "type": "string",
+                    "enum": ["5m", "1h"],
+                    "default": "5m",
+                    "description": "Anthropic ephemeral cache TTL ('5m' default; '1h' for multi-round reviews >5 minutes apart).",
                 },
                 "thread_id": {
                     "type": "string",
@@ -794,6 +978,30 @@ def _thread_commit(
         return len(hist) // 2
 
 
+def _has_thread_history(thread_id: str | None, model: str) -> bool:
+    if not thread_id:
+        return False
+    with _THREADS_LOCK:
+        state = _THREADS.get((thread_id, model))
+        return bool(state and state.get("history"))
+
+
+def _sanitize_truncated_for_thread(text: str) -> str:
+    """Strip warning boilerplate from a truncated reply so Turn N+1 retains clean continuity."""
+    cleaned = _WARNING_SUFFIX_RE.sub("", text or "").strip()
+    if _THINKING_ONLY_RE.match(cleaned) or not cleaned:
+        return "[TRUNCATED: output budget exhausted before visible output]"
+    if len(cleaned) > 16000:
+        cleaned = cleaned[:16000].rstrip() + "..."
+    return f"{cleaned}\n\n[TRUNCATED: output budget exhausted]"
+
+
+def _anthropic_cache_control(cache_ttl: str | None) -> dict[str, str]:
+    if (cache_ttl or "").strip().lower() == "1h":
+        return {"type": "ephemeral", "ttl": "1h"}
+    return {"type": "ephemeral"}
+
+
 def _call_anthropic(
     model: str,
     msgs: list[dict[str, str]],
@@ -806,6 +1014,7 @@ def _call_anthropic(
     images: list[tuple[str, str]] | None = None,
     cache_prefix: str | None = None,
     enable_turn_cache: bool = False,
+    cache_ttl: str | None = None,
 ) -> tuple[str, str]:
     sys_parts = [system] if system else []
     anth_msgs: list[dict[str, Any]] = []
@@ -827,12 +1036,13 @@ def _call_anthropic(
         blocks.append({"type": "text", "text": str(anth_msgs[target_idx]["content"])})
         anth_msgs[target_idx] = {"role": "user", "content": blocks}
 
+    cc = _anthropic_cache_control(cache_ttl)
     if enable_turn_cache and len(anth_msgs) >= 3:
         prev = anth_msgs[-2]
         if isinstance(prev.get("content"), str):
             anth_msgs[-2] = {
                 "role": prev["role"],
-                "content": [{"type": "text", "text": prev["content"], "cache_control": {"type": "ephemeral"}}],
+                "content": [{"type": "text", "text": prev["content"], "cache_control": dict(cc)}],
             }
 
     if max_tokens is not None:
@@ -848,16 +1058,22 @@ def _call_anthropic(
     }
     if cache_prefix or (enable_turn_cache and sys_parts):
         sys_blocks: list[dict[str, Any]] = []
-        if sys_parts:
-            sys_blocks.append({"type": "text", "text": "\n\n".join(sys_parts)})
         if cache_prefix:
+            # Static-first: place pinned cache_prefix BEFORE any dynamic system prompt so
+            # turn-to-turn system tweaks never invalidate the cached prefix.
             sys_blocks.append({
                 "type": "text",
                 "text": cache_prefix,
-                "cache_control": {"type": "ephemeral"},
+                "cache_control": dict(cc),
             })
-        elif sys_blocks:
-            sys_blocks[-1]["cache_control"] = {"type": "ephemeral"}
+            if sys_parts:
+                sys_blocks.append({"type": "text", "text": "\n\n".join(sys_parts)})
+        elif sys_parts:
+            sys_blocks.append({
+                "type": "text",
+                "text": "\n\n".join(sys_parts),
+                "cache_control": dict(cc),
+            })
         payload["system"] = sys_blocks
     elif sys_parts:
         payload["system"] = "\n\n".join(sys_parts)
@@ -902,6 +1118,8 @@ def _call_anthropic(
         tot_in = in_tok + cache_r + cache_w
         pct = f" ({int(round(100.0 * cache_r / tot_in))}%)" if tot_in > 0 and cache_r > 0 else ""
         tok += f" cache_r={cache_r}{pct} cache_w={cache_w}"
+    elif cache_prefix:
+        tok += " cache=unwritten"
     tok += f" out={_safe_int(u.get('output_tokens'))}"
     trunc_tag = " | truncated" if truncated else ""
     return text, f"[{model} | {ms}ms | {tok}{trunc_tag}]"
@@ -1130,10 +1348,15 @@ def tool_ask_model(args: dict[str, Any]) -> str:
     thread_id = _validate_thread_id(args.get("thread_id"))
     raw_prefix = args.get("cache_prefix")
     cache_prefix = str(raw_prefix) if raw_prefix is not None and str(raw_prefix).strip() else None
+    cache_ttl = args.get("cache_ttl")
+    if cache_ttl is not None and str(cache_ttl).strip().lower() not in ("5m", "1h"):
+        raise ValueError(f"Invalid cache_ttl {cache_ttl!r}: expected '5m' or '1h'.")
     system = args.get("system")
     reset_thread = bool(args.get("reset_thread", False))
 
-    candidates = [primary_model] + _resolve_role_fallbacks(used_role, primary_model)
+    raw_candidates = [primary_model] + _resolve_role_fallbacks(used_role, primary_model)
+    pinned_primary = bool(thread_id and not reset_thread and _has_thread_history(thread_id, primary_model))
+    candidates = _order_candidates_for_call(raw_candidates, pinned_primary=pinned_primary)
 
     def _run_candidate(cand_model: str) -> str:
         proto = _provider_protocol(cand_model)
@@ -1148,26 +1371,32 @@ def tool_ask_model(args: dict[str, Any]) -> str:
             msgs = new_msgs
             prompt_arg = args.get("prompt")
 
-        if proto == "anthropic":
-            text, footer = _call_anthropic(
-                cand_model, msgs, eff_system, args.get("max_tokens"), args.get("temperature"), timeout_s,
-                role_tag=used_role, reasoning_effort=effort, images=images,
-                cache_prefix=eff_prefix, enable_turn_cache=bool(thread_id),
-            )
-        elif proto == "chat":
-            text, footer = _call_chat(
-                cand_model, msgs, eff_system, effort, args.get("max_tokens"), args.get("temperature"), timeout_s,
-                role_tag=used_role, images=images, cache_prefix=eff_prefix,
-            )
-        else:
-            text, footer = _call_responses(
-                cand_model, prompt_arg, msgs, eff_system, effort, args.get("max_tokens"), args.get("temperature"), timeout_s,
-                role_tag=used_role, images=images, cache_prefix=eff_prefix,
-            )
+        sem = _get_provider_semaphore(cand_model)
+        with sem:
+            if proto == "anthropic":
+                text, footer = _call_anthropic(
+                    cand_model, msgs, eff_system, args.get("max_tokens"), args.get("temperature"), timeout_s,
+                    role_tag=used_role, reasoning_effort=effort, images=images,
+                    cache_prefix=eff_prefix, enable_turn_cache=bool(thread_id),
+                    cache_ttl=cache_ttl,
+                )
+            elif proto == "chat":
+                text, footer = _call_chat(
+                    cand_model, msgs, eff_system, effort, args.get("max_tokens"), args.get("temperature"), timeout_s,
+                    role_tag=used_role, images=images, cache_prefix=eff_prefix,
+                )
+            else:
+                text, footer = _call_responses(
+                    cand_model, prompt_arg, msgs, eff_system, effort, args.get("max_tokens"), args.get("temperature"), timeout_s,
+                    role_tag=used_role, images=images, cache_prefix=eff_prefix,
+                )
 
-        if thread_id and text and not footer.endswith(" | truncated]"):
-            turns = _thread_commit(thread_id, cand_model, eff_system, eff_prefix, new_msgs, text)
-            footer = f"[thread={thread_id} turns={turns}] {footer}"
+        is_truncated = footer.endswith(" | truncated]")
+        if thread_id and (text or is_truncated):
+            commit_text = _sanitize_truncated_for_thread(text) if is_truncated else text
+            turns = _thread_commit(thread_id, cand_model, eff_system, eff_prefix, new_msgs, commit_text)
+            trunc_meta = " truncated=true" if is_truncated else ""
+            footer = f"[thread={thread_id} turns={turns}{trunc_meta}] {footer}"
         if cand_model != primary_model:
             footer = f"[fallback: {primary_model} -> {cand_model}] {footer}"
         if used_role:
@@ -1179,10 +1408,14 @@ def tool_ask_model(args: dict[str, Any]) -> str:
         try:
             if thread_id:
                 with _get_thread_key_lock(thread_id, cand_model):
-                    return _run_candidate(cand_model)
-            return _run_candidate(cand_model)
+                    out = _run_candidate(cand_model)
+            else:
+                out = _run_candidate(cand_model)
+            _record_model_outcome(cand_model, ok=True)
+            return out
         except Exception as exc:
             last_exc = exc
+            _record_model_outcome(cand_model, ok=False, exc=exc)
             if idx + 1 < len(candidates) and _is_transient_fallback_error(exc):
                 _log(f"Transient error on {cand_model} ({exc}); falling back to {candidates[idx + 1]}")
                 continue
@@ -1218,6 +1451,7 @@ def tool_compare_models(args: dict[str, Any]) -> str:
         "prompt": prompt,
         "system": args.get("system"),
         "cache_prefix": args.get("cache_prefix"),
+        "cache_ttl": args.get("cache_ttl"),
         "thread_id": args.get("thread_id"),
         "reset_thread": bool(args.get("reset_thread", False)),
         "images": args.get("images"),
@@ -1244,7 +1478,7 @@ def tool_run_codex_task(args: dict[str, Any]) -> str:
     prompt = str(args.get("prompt") or "")
     if not prompt:
         raise ValueError("Missing required parameter: prompt")
-    model, effort, _ = _resolve_target(args.get("model"), args.get("role"), args.get("reasoning_effort"))
+    model, effort, used_role = _resolve_target(args.get("model"), args.get("role"), args.get("reasoning_effort"))
     workdir = os.path.expanduser(str(args.get("workdir") or os.getcwd()))
     sandbox = str(args.get("sandbox") or "read-only")
     if sandbox not in ("read-only", "workspace-write"):
@@ -1253,9 +1487,15 @@ def tool_run_codex_task(args: dict[str, Any]) -> str:
     if not os.path.isfile(CODEX_BIN) or not os.access(CODEX_BIN, os.X_OK):
         raise FileNotFoundError(f"Codex executable not found: {CODEX_BIN}")
 
-    cmd = [CODEX_BIN, "exec", "-m", model, "-s", sandbox, "-C", workdir, "--skip-git-repo-check"]
-    if effort:
-        cmd.extend(["-c", f'model_reasoning_effort="{effort}"'])
+    profile_path = os.path.join(CODEX_DIR, f"{used_role}.config.toml") if used_role else ""
+    if used_role and os.path.isfile(profile_path):
+        cmd = [CODEX_BIN, "exec", "-p", used_role, "-s", sandbox, "-C", workdir, "--skip-git-repo-check"]
+        if args.get("reasoning_effort"):
+            cmd.extend(["-c", f'model_reasoning_effort="{effort}"'])
+    else:
+        cmd = [CODEX_BIN, "exec", "-m", model, "-s", sandbox, "-C", workdir, "--skip-git-repo-check"]
+        if effort:
+            cmd.extend(["-c", f'model_reasoning_effort="{effort}"'])
     cmd.append(prompt)
 
     env = os.environ.copy()
@@ -1397,6 +1637,27 @@ def tool_bifrost_status(args: dict[str, Any]) -> str:
                 rcost = sum(float(x[8] or 0.0) for x in items)
                 tg, inf = role_split.get(rname, [0, 0])
                 lines.append(f"  - role={rname}: calls={len(items)} ({tg} tag/{inf} inf), err={errs}, trunc={truncs}, cache={cp:.0f}%, p50={p50}, cost=${rcost:.4f}")
+            direct_cnt = len(by_role.get("direct") or [])
+            tot_role_calls = sum(len(v) for v in by_role.values())
+            if direct_cnt >= 5 and tot_role_calls > 0 and (direct_cnt / tot_role_calls) >= 0.20:
+                lines.append(
+                    f"  Hint: role=direct accounts for {direct_cnt}/{tot_role_calls} ({direct_cnt * 100 // tot_role_calls}%) "
+                    "of role traffic — pass role= instead of explicit model= for automatic fallback_models and role SLO telemetry."
+                )
+
+        if _HEALTH_MOD is not None and os.path.isfile(BIFROST_HEALTH_PATH):
+            try:
+                hstore = _HEALTH_MOD.load_health(BIFROST_HEALTH_PATH)
+                active_deg = []
+                for hslug, hrec in sorted((hstore.get("entries") or {}).items()):
+                    eff, detail = _HEALTH_MOD.effective_status(hrec)
+                    if eff == "degraded":
+                        active_deg.append(f"  - {hslug}: {detail}")
+                if active_deg:
+                    lines.extend(["", "Active Circuit-Breaker Cooldowns:"])
+                    lines.extend(active_deg)
+            except Exception:
+                pass
 
         if has_tools_col and tool_counts:
             lines.extend(["", f"Top Tools (via tool_call_names, last {days} day(s)):"])

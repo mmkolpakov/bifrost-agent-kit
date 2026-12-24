@@ -2,6 +2,14 @@
 
 All notable changes to `bifrost-agent-kit` are documented in this file.
 
+## [1.7.0] - 2026-12-24
+
+- **F1 (Anthropic prompt caching):** placed `cache_prefix` static-first (before dynamic `system` text) in `bifrost-mcp-server.py`, added optional `cache_ttl` (`"5m"` | `"1h"`) on `ask_model` / `compare_models`, and added a `cache=unwritten` diagnostic token when a prefix is supplied yet neither read nor created.
+- **F2 (Truncated thread continuity):** committed truncated (`max_tokens` / `length` / `incomplete`) turns into `thread_id` with sanitized partial text and `[thread=<id> turns=<N> truncated=true]` instead of silently dropping Turn 1 and pinned `cache_prefix`.
+- **F3 (Codex headless worker profiles):** added optional `disabled_mcp_servers` in `roles.json` (`sync-roles.py` renders TOML-quoted `[mcp_servers.<name>] enabled = false` in `<role>.config.toml`) and updated `run_codex_task` to pass `-p <role>` when a synced profile exists.
+- **Concurrency & runtime circuit breaker:** added per-provider concurrency semaphores (`BIFROST_PROVIDER_CONCURRENCY`, `BIFROST_PROVIDER_LIMITS`), file-locked (`flock`) `update_health_entry` in `bifrost_health.py`, and bounded runtime circuit-breaker failover (`60s -> 180s -> 300s` after 2 consecutive transient errors) with warm-thread pinning and all-degraded probe guards.
+- **SLO-aware diagnostics:** upgraded `bifrost-doctor` with trailing `--slo-hours 24` (`--strict-slo`) checks separating upstream errors from `499` cancellations, min-sample-gated `p95`, cache-eligible long-context hit %, and active circuit-breaker cooldown reporting; added `role=direct` hint in `bifrost_status`.
+
 ## [1.6.3] - 2026-12-23
 
 - Added GitHub Actions CI matrix across Python 3.10–3.13 (`unittest`, JSON template validation, `bash -n`).

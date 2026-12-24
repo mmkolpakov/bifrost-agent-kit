@@ -111,6 +111,59 @@ class TestAdaptiveHealth(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 bifrost_health.load_health(hp)
 
+    def test_locked_update_health_entry_threshold_and_doctor_slo(self) -> None:
+        doc_spec = importlib.util.spec_from_file_location(
+            "doctor_mod", os.path.join(SCRIPTS_DIR, "doctor.py")
+        )
+        doctor_mod = importlib.util.module_from_spec(doc_spec)
+        assert doc_spec and doc_spec.loader
+        doc_spec.loader.exec_module(doctor_mod)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            hp = os.path.join(tmp, "health.json")
+            t0 = 1_700_000_000.0
+            # 1 failure with threshold=2 does not degrade yet
+            r1 = bifrost_health.update_health_entry(
+                "prov/m1", ok=False, http_status=502, message="bad gw", path=hp, now_ts=t0, min_failures_to_degrade=2
+            )
+            self.assertNotEqual(r1["status"], "degraded")
+            # 2nd consecutive failure degrades with 60s cooldown
+            r2 = bifrost_health.update_health_entry(
+                "prov/m1", ok=False, http_status=502, message="bad gw", path=hp, now_ts=t0 + 5, min_failures_to_degrade=2
+            )
+            self.assertEqual(r2["status"], "degraded")
+            self.assertEqual(r2["ttl_seconds"], 60)
+            # Success clears degradation
+            r3 = bifrost_health.update_health_entry("prov/m1", ok=True, path=hp, now_ts=t0 + 10)
+            self.assertEqual(r3["status"], "ok")
+
+            # SLO evaluation separates err vs 499, gates p95 by min_samples, and checks long-context cache only
+            db = os.path.join(tmp, "logs.db")
+            con = sqlite3.connect(db)
+            con.execute(
+                "CREATE TABLE logs (provider TEXT, model TEXT, status TEXT, stop_reason TEXT, latency REAL, "
+                "prompt_tokens INT, cached_read_tokens INT, cost REAL, timestamp TEXT)"
+            )
+            rows = [
+                ("gw", "flaky", "error", "", 5000.0, 1000, 0, 0.0) for _ in range(2)
+            ] + [
+                ("gw", "flaky", "cancelled", "", 300000.0, 1000, 0, 0.1) for _ in range(2)
+            ] + [
+                ("gw", "flaky", "success", "stop", 12000.0, 6000, 300, 0.05) for _ in range(3)
+            ]
+            con.executemany("INSERT INTO logs VALUES (?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))", rows)
+            con.commit()
+            con.close()
+
+            slo = doctor_mod.evaluate_slo_window(db, hours=24, min_samples=5)
+            self.assertEqual(slo["total_calls"], 7)
+            self.assertEqual(slo["total_cancelled"], 2)
+            self.assertAlmostEqual(slo["cancelled_req_minutes"], 10.0, places=2)
+            self.assertEqual(len(slo["breaches"]), 1)
+            self.assertIn("err=2/7", slo["breaches"][0])
+            self.assertIn("499=2/7", slo["breaches"][0])
+            self.assertIn("long_ctx_cache=5%", slo["breaches"][0])
+
 
 class TestCodexCatalogSync(unittest.TestCase):
     def test_hide_degraded_vs_show_all_and_context_inference(self) -> None:
