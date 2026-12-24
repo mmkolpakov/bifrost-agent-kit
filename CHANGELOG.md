@@ -2,6 +2,11 @@
 
 All notable changes to `bifrost-agent-kit` are documented in this file.
 
+## [1.9.0] - 2026-12-24
+
+- **Vendor-neutral domain MCP presets (`presets/mcp/`):** added zero-secret presets (`code-intel`, `browser-devtools` with a 12-tool `enabled_tools` allowlist trimmed from 38 raw tools, `research-lit`, `lean-math`, `postgres-ro`) for maintaining cross-client MCP capability parity across Codex CLI, Claude Code, Qwen Code, and Antigravity without hitting Codex's 100-tool deferred threshold.
+- **Cross-client preset installer & live MCP smoke probe (`bifrost-install-clients --mcp-preset` / `--check-mcp`):** renders domain presets idempotently into Codex TOML (preserving manual/OAuth sections without duplicating tables) and Claude (`~/.claude.json`), Qwen, and Antigravity JSON configs, and probes configured MCP servers (`initialize` + `tools/list`, latency, HTTP `401/403` auth reporting, and effective tool-budget warning at `>= 80`).
+
 ## [1.8.1] - 2026-12-24
 
 - **Tiered Verification & Stale-Audit Gate:** added a concise rule to `presets/skills/AGENTS-skills-guardrail.md` separating Tier 1 (deterministic + cross-artifact ref checks), Tier 2 (diff-scoped 2–3 family checks), and Tier 3 (frozen-RC blind matrix) and forbidding citing `STALE` audit receipts (`askit audit check --strict`) as current `PASS` after coupled files change.

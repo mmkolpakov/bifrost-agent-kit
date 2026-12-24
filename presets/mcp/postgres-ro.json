@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "preset": "postgres-ro",
+  "domain": "database-readonly",
+  "description": "Read-only PostgreSQL schema inspection, EXPLAIN plans, and index advisor with write guardrails (no credentials stored in preset).",
+  "policy_trigger": "PostgreSQL schema inspection & EXPLAIN tuning: use postgres-ro (strict read-only restricted mode); never run unrestricted write psql against production.",
+  "servers": {
+    "postgres-ro": {
+      "transport": "stdio",
+      "command": "uvx",
+      "args": ["postgres-mcp", "--access-mode=restricted"],
+      "env_vars": ["DATABASE_URI"],
+      "required": false,
+      "startup_timeout_sec": 20,
+      "tool_timeout_sec": 60,
+      "notes": "Set DATABASE_URI in your local shell/env with a read-only PostgreSQL role before enabling."
+    }
+  }
+}

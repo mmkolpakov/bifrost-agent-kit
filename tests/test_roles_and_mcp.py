@@ -1481,6 +1481,135 @@ class TestInstallClients(unittest.TestCase):
             ag_merged = json.loads((ag_dir / "mcp_config.json").read_text(encoding="utf-8"))
             self.assertEqual(ag_merged["mcpServers"]["bifrost-models"]["env"]["CUSTOM_VAR"], "keep")
 
+    def test_mcp_presets_render_parity_and_live_smoke_probe(self) -> None:
+        import io
+        import sys
+        from contextlib import redirect_stdout
+
+        install_clients = _load("install_clients", "install-clients.py")
+        presets_dir = Path(SCRIPTS_DIR).parent / "presets" / "mcp"
+        presets = install_clients.list_mcp_presets(presets_dir)
+        self.assertGreaterEqual(len(presets), 5)
+        names = {p["preset"] for p in presets}
+        self.assertTrue({"code-intel", "browser-devtools", "research-lit", "lean-math", "postgres-ro"}.issubset(names))
+
+        # No preset JSON may embed real secrets
+        for pfile in presets_dir.glob("*.json"):
+            txt = pfile.read_text(encoding="utf-8")
+            self.assertNotIn("sk-", txt)
+            self.assertNotIn("Bearer ", txt)
+
+        # Invalid preset name rejected (path traversal)
+        with self.assertRaises(ValueError):
+            install_clients.load_mcp_preset("../evil", presets_dir)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            (home / ".codex").mkdir()
+            (home / ".codex" / "config.toml").write_text('model = "demo"\n', encoding="utf-8")
+            (home / ".claude.json").write_text(json.dumps({"mcpServers": {"existing": {"command": "x"}}}) + "\n", encoding="utf-8")
+            (home / ".qwen").mkdir()
+            (home / ".qwen" / "settings.json").write_text("{}\n", encoding="utf-8")
+            (home / ".gemini" / "antigravity").mkdir(parents=True)
+            (home / ".gemini" / "antigravity" / "mcp_config.json").write_text('{"mcpServers":{}}\n', encoding="utf-8")
+
+            # Wire browser-devtools + lean-math across all 4 clients
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = install_clients.main([
+                    "--home", str(home),
+                    "--presets-dir", str(presets_dir),
+                    "--mcp-preset", "browser-devtools,lean-math",
+                ])
+            self.assertEqual(rc, 0)
+            codex_txt = (home / ".codex" / "config.toml").read_text(encoding="utf-8")
+            self.assertIn("[mcp_servers.chrome-devtools]", codex_txt)
+            self.assertIn("enabled_tools = [", codex_txt)
+            self.assertIn("[mcp_servers.lean-lsp]", codex_txt)
+            if tomllib is not None:
+                parsed = tomllib.loads(codex_txt)
+                self.assertEqual(len(parsed["mcp_servers"]["chrome-devtools"]["enabled_tools"]), 12)
+
+            cl_ms = json.loads((home / ".claude.json").read_text(encoding="utf-8"))["mcpServers"]
+            self.assertIn("existing", cl_ms)
+            self.assertIn("chrome-devtools", cl_ms)
+            self.assertIn("lean-lsp", cl_ms)
+
+            # Check -> OK (exit 0)
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc_ok = install_clients.main([
+                    "--home", str(home),
+                    "--presets-dir", str(presets_dir),
+                    "--mcp-preset", "browser-devtools,lean-math",
+                    "--check",
+                ])
+            self.assertEqual(rc_ok, 0)
+
+            # Manual Codex conflict with same command but mismatched args returns STALE
+            (home / ".codex" / "config.toml").write_text('[mcp_servers.codegraph]\ncommand = "codegraph"\nargs = ["old"]\n', encoding="utf-8")
+            st_c, _ = install_clients.sync_mcp_preset_codex(
+                home, "code-intel", install_clients.load_mcp_preset("code-intel", presets_dir)["servers"],
+                check=False, dry_run=False, uninstall=False, skip_missing=False,
+            )
+            self.assertEqual(st_c, "STALE")
+            self.assertEqual((home / ".codex" / "config.toml").read_text(encoding="utf-8").count("[mcp_servers.codegraph]"), 1)
+
+            # Uninstall removes only preset servers from Claude without touching 'existing'
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc_un = install_clients.main([
+                    "--home", str(home),
+                    "--client", "claude-code",
+                    "--presets-dir", str(presets_dir),
+                    "--mcp-preset", "lean-math",
+                    "--uninstall",
+                ])
+            self.assertEqual(rc_un, 0)
+            cl_after = json.loads((home / ".claude.json").read_text(encoding="utf-8"))["mcpServers"]
+            self.assertIn("existing", cl_after)
+            self.assertIn("chrome-devtools", cl_after)
+            self.assertNotIn("lean-lsp", cl_after)
+
+            # Transport switch (command -> url) removes stale transport keys cleanly
+            (home / ".claude.json").write_text(
+                json.dumps({"mcpServers": {"exa": {"command": "old-exa", "args": [], "env": {"KEEP": "1"}}}}) + "\n",
+                encoding="utf-8",
+            )
+            install_clients.sync_mcp_preset_json(
+                "claude-code", home, "research-lit",
+                {"exa": {"transport": "http", "url": "https://mcp.exa.ai/mcp"}},
+                antigravity_config=None, check=False, dry_run=False, uninstall=False, skip_missing=False,
+            )
+            exa_after = json.loads((home / ".claude.json").read_text(encoding="utf-8"))["mcpServers"]["exa"]
+            self.assertNotIn("command", exa_after)
+            self.assertEqual(exa_after["url"], "https://mcp.exa.ai/mcp")
+            self.assertEqual(exa_after["env"], {"KEEP": "1"})
+
+            # Live stdio probe test with a synthetic 1-file Python MCP stub + enabled_tools trimming
+            stub = home / "stub_mcp.py"
+            stub.write_text(
+                "import json, sys\n"
+                "for line in sys.stdin:\n"
+                "    msg = json.loads(line)\n"
+                "    if msg.get('method') == 'initialize':\n"
+                "        print(json.dumps({'jsonrpc':'2.0','id':msg['id'],'result':{'protocolVersion':'2025-03-26'}}), flush=True)\n"
+                "    elif msg.get('method') == 'tools/list':\n"
+                "        print(json.dumps({'jsonrpc':'2.0','id':msg['id'],'result':{'tools':[{'name':'a'},{'name':'b'},{'name':'c'}]}}), flush=True)\n",
+                encoding="utf-8",
+            )
+            res_ok = install_clients.probe_single_mcp(
+                "stub", {"command": sys.executable, "args": [str(stub)], "enabled_tools": ["a", "b"]}, timeout_s=4.0
+            )
+            self.assertEqual(res_ok["status"], "OK")
+            self.assertEqual(res_ok["raw_tools"], 3)
+            self.assertEqual(res_ok["effective_tools"], 2)
+
+            res_dis = install_clients.probe_single_mcp("off", {"enabled": False, "command": "nope"})
+            self.assertEqual(res_dis["status"], "DISABLED")
+            res_miss = install_clients.probe_single_mcp("bad", {"command": "definitely-nonexistent-mcp-bin-xyz"})
+            self.assertEqual(res_miss["status"], "MISSING_BIN")
+
 
 if __name__ == "__main__":
     unittest.main()

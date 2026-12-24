@@ -1,0 +1,27 @@
+{
+  "schema_version": 1,
+  "preset": "lean-math",
+  "domain": "formal-verification",
+  "description": "Lean 4 live LSP goal/tactic inspection and Mathlib semantic search (replaces blind lake build retry loops).",
+  "policy_trigger": "Lean 4 formalization & Mathlib lemma lookup: query lean-lsp-mcp for live goal state / diagnostics and lean-explore for Mathlib declarations before running full lake build.",
+  "servers": {
+    "lean-lsp": {
+      "transport": "stdio",
+      "command": "uvx",
+      "args": ["lean-lsp-mcp"],
+      "required": false,
+      "startup_timeout_sec": 30,
+      "tool_timeout_sec": 120,
+      "notes": "Requires Lean 4 / elan toolchain installed locally; exposes live tactic goal state and diagnostics."
+    },
+    "lean-explore": {
+      "transport": "stdio",
+      "command": "uvx",
+      "args": ["lean-explore", "mcp", "serve"],
+      "required": false,
+      "startup_timeout_sec": 30,
+      "tool_timeout_sec": 60,
+      "notes": "Hybrid BM25+semantic search over Mathlib, Batteries, and PhysLean declarations."
+    }
+  }
+}

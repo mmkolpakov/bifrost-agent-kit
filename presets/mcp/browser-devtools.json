@@ -1,0 +1,37 @@
+{
+  "schema_version": 1,
+  "preset": "browser-devtools",
+  "domain": "web-ui-debugging",
+  "description": "Chrome DevTools MCP trimmed to 12 core inspection/interaction tools (down from 38 raw tools) to avoid hitting Codex's 100-tool deferred threshold.",
+  "excluded_workflows": [
+    "Lighthouse audits (lighthouse_audit)",
+    "Performance trace profiling (performance_*)",
+    "Heap snapshot leak debugging (take_heapsnapshot)",
+    "Device/network emulation & screencast (emulate, screencast_*)"
+  ],
+  "policy_trigger": "Live web UI / DOM / console / network debugging: use chrome-devtools (list_pages, navigate_page, take_snapshot, take_screenshot, list_console_messages, list_network_requests).",
+  "servers": {
+    "chrome-devtools": {
+      "transport": "stdio",
+      "command": "npx",
+      "args": ["-y", "chrome-devtools-mcp@1.17.0"],
+      "required": false,
+      "startup_timeout_sec": 30,
+      "tool_timeout_sec": 60,
+      "enabled_tools": [
+        "list_pages",
+        "select_page",
+        "new_page",
+        "navigate_page",
+        "take_snapshot",
+        "take_screenshot",
+        "click",
+        "fill",
+        "evaluate_script",
+        "list_console_messages",
+        "list_network_requests",
+        "wait_for"
+      ]
+    }
+  }
+}

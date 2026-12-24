@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "preset": "code-intel",
+  "domain": "code-navigation",
+  "description": "Semantic symbol/call-graph navigation for large repositories (cuts blind grep/read_file churn).",
+  "mutually_exclusive_note": "Use either codegraph OR serena per project — running both duplicates symbol navigation schemas.",
+  "policy_trigger": "Large-repo symbol/call-graph navigation: use codegraph_explore before broad greps when tracing cross-file callers or impact.",
+  "servers": {
+    "codegraph": {
+      "transport": "stdio",
+      "command": "codegraph",
+      "args": ["serve", "--mcp"],
+      "required": false,
+      "startup_timeout_sec": 15,
+      "tool_timeout_sec": 60
+    }
+  },
+  "alternatives": {
+    "serena": {
+      "transport": "stdio",
+      "command": "uvx",
+      "args": ["--from", "git+https://github.com/oraios/serena", "serena", "start-mcp-server"],
+      "required": false,
+      "startup_timeout_sec": 30,
+      "tool_timeout_sec": 120,
+      "notes": "LSP-backed semantic navigation/editing for Kotlin, TypeScript, Python; choose instead of codegraph when deep LSP refactoring is needed."
+    }
+  }
+}

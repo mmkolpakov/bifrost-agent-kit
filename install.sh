@@ -6,8 +6,9 @@ BIFROST_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/bifrost"
 BIN_DIR="$HOME/.local/bin"
 SYSTEMD_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 
-mkdir -p "$BIN_DIR" "$BIFROST_DIR/providers.d" "$SYSTEMD_DIR"
+mkdir -p "$BIN_DIR" "$BIFROST_DIR/providers.d" "$BIFROST_DIR/mcp-presets" "$SYSTEMD_DIR"
 chmod 700 "$BIFROST_DIR" "$BIFROST_DIR/providers.d"
+install -m 644 "$REPO_DIR/presets/mcp/"*.json "$BIFROST_DIR/mcp-presets/"
 
 # 1. Install CLI scripts to ~/.local/bin
 install -m 755 "$REPO_DIR/scripts/bifrost_health.py" "$BIN_DIR/bifrost_health.py"

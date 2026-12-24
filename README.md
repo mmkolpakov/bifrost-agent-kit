@@ -82,7 +82,7 @@ Run `bifrost-install-clients --check` to inspect detected clients (`OK`/`MISSING
 | Path | Purpose |
 |---|---|
 | `bifrost/` | Gateway config template and `NO_PROXY` launcher script |
-| `presets/` | Vendor-neutral protocol templates and shared skills lockfile example |
+| `presets/` | Vendor-neutral protocol templates, domain MCP presets (`presets/mcp/`), and shared skills lockfile example |
 | `examples/` | Generic and named provider templates, starter policy, `roles.json`, Promptfoo evals, and MCP recipes |
 | `clients/` | Per-client configuration snippets and wrappers (`codex`, `claude-code`, `qwen-code`, `antigravity`) |
 | `scripts/` | Stdlib Python tools (`bifrost-mcp-server`, `install-clients`, `probe-models`, `sync-codex-catalog`, `sync-roles`, `roles-bench`, `ai-skills-sync`, `sync-ai-policy`, `doctor`) |

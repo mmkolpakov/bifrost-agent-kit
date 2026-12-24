@@ -1,0 +1,35 @@
+{
+  "schema_version": 1,
+  "preset": "research-lit",
+  "domain": "docs-and-web-grounding",
+  "description": "Live library documentation (Context7) and fresh web search (Exa) for cross-client parity across Codex, Claude Code, and Qwen Code.",
+  "policy_trigger": "Library/API docs: call context7 (resolve-library-id -> query-docs) before guessing APIs. Fresh web/benchmarks/specs: call exa (web_search_exa) or host search_web.",
+  "servers": {
+    "context7": {
+      "transport": "http",
+      "url": "https://mcp.context7.com/mcp",
+      "required": false,
+      "startup_timeout_sec": 20,
+      "tool_timeout_sec": 60
+    },
+    "exa": {
+      "transport": "http",
+      "url": "https://mcp.exa.ai/mcp",
+      "required": false,
+      "startup_timeout_sec": 20,
+      "tool_timeout_sec": 60,
+      "notes": "Works over Streamable HTTP; configure bearer_token_env_var = EXA_API_KEY if higher rate limits are needed."
+    }
+  },
+  "optional_servers": {
+    "scholar-mcp": {
+      "transport": "stdio",
+      "command": "uvx",
+      "args": ["scholar-mcp"],
+      "required": false,
+      "startup_timeout_sec": 30,
+      "tool_timeout_sec": 90,
+      "notes": "Optional for CLI clients without a native literature plugin (arXiv, Semantic Scholar, OpenAlex citation graphs & BibTeX)."
+    }
+  }
+}
