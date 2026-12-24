@@ -68,12 +68,14 @@ cd bifrost-agent-kit
 
 ## Client wiring
 
+Run `bifrost-install-clients --check` to inspect detected clients (`OK`/`MISSING`/`STALE`/`SKIPPED`) or `bifrost-install-clients --dry-run` / `bifrost-install-clients` to wire them idempotently with timestamped backups (`--uninstall` removes managed entries). Manual snippets are also provided:
+
 | Client | Setup |
 |---|---|
-| Codex CLI / Desktop | Merge [clients/codex/config.snippet.toml](clients/codex/config.snippet.toml), run `bifrost-sync-codex-catalog`, and install `NO_PROXY` wrappers if needed ([clients/codex/README.md](clients/codex/README.md)) |
-| Claude Code | Merge [clients/claude-code/settings.example.json](clients/claude-code/settings.example.json) into `~/.claude/settings.json` |
-| Qwen Code CLI | Merge [clients/qwen-code/settings.example.json](clients/qwen-code/settings.example.json) into `~/.qwen/settings.json` ([clients/qwen-code/README.md](clients/qwen-code/README.md)) |
-| Antigravity / MCP clients | Merge [clients/antigravity/mcp_config.example.json](clients/antigravity/mcp_config.example.json) and replace `$HOME` with your absolute home path |
+| Codex CLI / Desktop | `bifrost-install-clients --client codex` or merge [clients/codex/config.snippet.toml](clients/codex/config.snippet.toml), run `bifrost-sync-codex-catalog`, and install `NO_PROXY` wrappers if needed ([clients/codex/README.md](clients/codex/README.md)) |
+| Claude Code | `bifrost-install-clients --client claude-code` or merge [clients/claude-code/settings.example.json](clients/claude-code/settings.example.json) into `~/.claude/settings.json` |
+| Qwen Code CLI | `bifrost-install-clients --client qwen-code` or merge [clients/qwen-code/settings.example.json](clients/qwen-code/settings.example.json) into `~/.qwen/settings.json` ([clients/qwen-code/README.md](clients/qwen-code/README.md)) |
+| Antigravity / MCP clients | `bifrost-install-clients --client antigravity` or merge [clients/antigravity/mcp_config.example.json](clients/antigravity/mcp_config.example.json) and replace `$HOME` with your absolute home path |
 
 ## Repository layout
 
@@ -83,7 +85,7 @@ cd bifrost-agent-kit
 | `presets/` | Vendor-neutral protocol templates and shared skills lockfile example |
 | `examples/` | Generic and named provider templates, starter policy, `roles.json`, Promptfoo evals, and MCP recipes |
 | `clients/` | Per-client configuration snippets and wrappers (`codex`, `claude-code`, `qwen-code`, `antigravity`) |
-| `scripts/` | Stdlib Python tools (`bifrost-mcp-server`, `probe-models`, `sync-codex-catalog`, `sync-roles`, `roles-bench`, `ai-skills-sync`, `sync-ai-policy`, `doctor`) |
+| `scripts/` | Stdlib Python tools (`bifrost-mcp-server`, `install-clients`, `probe-models`, `sync-codex-catalog`, `sync-roles`, `roles-bench`, `ai-skills-sync`, `sync-ai-policy`, `doctor`) |
 | `systemd/` | User service and catalog sync timer templates |
 | `tests/` | Synthetic unittest suite (`python3 -W error -m unittest`) |
 

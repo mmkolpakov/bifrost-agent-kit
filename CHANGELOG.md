@@ -2,6 +2,12 @@
 
 All notable changes to `bifrost-agent-kit` are documented in this file.
 
+## [1.8.0] - 2026-12-24
+
+- **Phase-level latency attribution:** `bifrost-mcp-server.py` now measures and reports semaphore wait (`q=`), time-to-first-byte (`ttfb=`), and streaming time (`stream=`) in response footers so slow calls show whether time went to local queueing, upstream thinking/cold-prefill, or streaming.
+- **Idempotent 4-client installer (`bifrost-install-clients`):** added `scripts/install-clients.py` to wire, check (`OK/MISSING/STALE/SKIPPED`), dry-run, or uninstall the four supported client configs (`codex`, `claude-code`, `qwen-code`, `antigravity`) with timestamped backups and atomic `0600` writes.
+- **CI-attested releases:** added `.github/workflows/release.yml` to build tagged `.tar.gz` archives, generate `SHA256SUMS`, and publish GitHub build provenance attestations (`actions/attest-build-provenance@v2`).
+
 ## [1.7.1] - 2026-12-24
 
 - **Typed upstream errors (zero regex scraping):** replaced string/regex parsing in `bifrost-mcp-server.py` with `BifrostUpstreamError(status_code, error_code, transient, payload)` raised directly from `_http_json` and `_assemble_sse`. Fixes the live SSE `response.failed` `"status_code": 502` spacing bug, covers full `520–529` + `upstream_error`/`overloaded` transient codes, and removes the unsafe `503` unknown-status default.

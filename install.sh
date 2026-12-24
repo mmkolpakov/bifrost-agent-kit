@@ -20,6 +20,7 @@ install -m 755 "$REPO_DIR/scripts/sync-roles.py" "$BIN_DIR/bifrost-sync-roles"
 ln -sf "$BIN_DIR/bifrost-sync-roles" "$BIN_DIR/bifrost-resolve-role"
 install -m 755 "$REPO_DIR/scripts/roles-bench.py" "$BIN_DIR/bifrost-roles-bench"
 install -m 755 "$REPO_DIR/scripts/ai-skills-sync.py" "$BIN_DIR/ai-skills-sync"
+install -m 755 "$REPO_DIR/scripts/install-clients.py" "$BIN_DIR/bifrost-install-clients"
 install -m 755 "$REPO_DIR/scripts/doctor.py" "$BIN_DIR/bifrost-doctor"
 install -m 700 "$REPO_DIR/bifrost/run-bifrost.sh" "$BIFROST_DIR/run-bifrost.sh"
 

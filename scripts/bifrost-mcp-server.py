@@ -111,7 +111,7 @@ CHAT_PROVIDERS = {
 }
 
 SERVER_NAME = "bifrost-models"
-SERVER_VERSION = "1.7.3"
+SERVER_VERSION = "1.8.0"
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
 MAX_THREADS = 64
 MAX_THREAD_TURNS = 40
@@ -552,6 +552,7 @@ def _http_json(
     body: dict[str, Any] | None = None,
     headers: dict[str, str] | None = None,
     timeout_s: int = 180,
+    timing: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     streaming = bool(body and body.get("stream") is True)
     req_headers = {"Accept": "text/event-stream, application/json" if streaming else "application/json"}
@@ -562,12 +563,19 @@ def _http_json(
     if headers:
         req_headers.update(headers)
     req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
-    deadline = time.monotonic() + timeout_s
+    t_start = time.monotonic()
+    deadline = t_start + timeout_s
     try:
         with _DIRECT_OPENER.open(req, timeout=timeout_s) as resp:
             if not streaming:
-                return json.loads(resp.read().decode("utf-8", errors="replace"))
-            return _read_streaming_response(resp, url, deadline)
+                t_hdr = time.monotonic()
+                raw = resp.read()
+                if timing is not None:
+                    now_end = time.monotonic()
+                    timing["ttfb_ms"] = max(0, int((t_hdr - t_start) * 1000))
+                    timing["stream_ms"] = max(0, int((now_end - t_hdr) * 1000))
+                return json.loads(raw.decode("utf-8", errors="replace"))
+            return _read_streaming_response(resp, url, deadline, t_start=t_start, timing=timing)
     except urllib.error.HTTPError as exc:
         err_body = ""
         try:
@@ -734,7 +742,14 @@ def _flush_sse_event(event_name: str, data_lines: list[str], events: list[tuple[
         events.append((event_name or "message", parsed))
 
 
-def _read_streaming_response(resp: Any, url: str, deadline: float) -> dict[str, Any]:
+def _read_streaming_response(
+    resp: Any,
+    url: str,
+    deadline: float,
+    *,
+    t_start: float | None = None,
+    timing: dict[str, int] | None = None,
+) -> dict[str, Any]:
     protocol = _stream_protocol(url)
     hdrs = getattr(resp, "headers", None)
     content_type = str(hdrs.get("Content-Type", "") if hdrs is not None and hasattr(hdrs, "get") else "").lower()
@@ -742,6 +757,7 @@ def _read_streaming_response(resp: Any, url: str, deadline: float) -> dict[str, 
     data_lines: list[str] = []
     event_name = ""
     detected = False
+    first_byte_at: float | None = None
     is_sse = content_type.startswith("text/event-stream")
     while True:
         remaining = deadline - time.monotonic()
@@ -765,11 +781,16 @@ def _read_streaming_response(resp: Any, url: str, deadline: float) -> dict[str, 
             if not stripped or stripped.startswith(":"):
                 continue
             detected = True
+            first_byte_at = time.monotonic()
             is_sse = is_sse or stripped.startswith("event:") or stripped.startswith("data:")
             if not is_sse:
                 rest = resp.read()
                 if isinstance(rest, bytes):
                     rest = rest.decode("utf-8", errors="replace")
+                if timing is not None and t_start is not None:
+                    now_end = time.monotonic()
+                    timing["ttfb_ms"] = int((first_byte_at - t_start) * 1000)
+                    timing["stream_ms"] = max(0, int((now_end - first_byte_at) * 1000))
                 return json.loads(line + rest)
         if line.startswith(":"):
             continue
@@ -785,6 +806,11 @@ def _read_streaming_response(resp: Any, url: str, deadline: float) -> dict[str, 
         elif not line and data_lines:
             _flush_sse_event(event_name, data_lines, events)
             event_name, data_lines = "", []
+    if timing is not None and t_start is not None:
+        now_end = time.monotonic()
+        fb = first_byte_at if first_byte_at is not None else now_end
+        timing["ttfb_ms"] = max(0, int((fb - t_start) * 1000))
+        timing["stream_ms"] = max(0, int((now_end - fb) * 1000))
     return _assemble_sse(protocol, events) if (is_sse or events) else {}
 
 
@@ -1130,6 +1156,20 @@ def _anthropic_cache_control(cache_ttl: str | None) -> dict[str, str]:
     return {"type": "ephemeral"}
 
 
+def _format_timing(total_ms: int, *, queue_ms: int = 0, timing: dict[str, int] | None = None) -> str:
+    """Format total call duration with optional queue/TTFB/stream breakdown."""
+    parts: list[str] = []
+    if queue_ms >= 50:
+        parts.append(f"q={queue_ms}ms")
+    if timing and "ttfb_ms" in timing:
+        parts.append(f"ttfb={timing['ttfb_ms']}ms")
+        if timing.get("stream_ms", 0) > 0:
+            parts.append(f"stream={timing['stream_ms']}ms")
+    if parts:
+        return f"{total_ms}ms ({' '.join(parts)})"
+    return f"{total_ms}ms"
+
+
 def _call_anthropic(
     model: str,
     msgs: list[dict[str, str]],
@@ -1143,6 +1183,7 @@ def _call_anthropic(
     cache_prefix: str | None = None,
     enable_turn_cache: bool = False,
     cache_ttl: str | None = None,
+    queue_ms: int = 0,
 ) -> tuple[str, str]:
     sys_parts = [system] if system else []
     anth_msgs: list[dict[str, Any]] = []
@@ -1217,7 +1258,15 @@ def _call_anthropic(
     role_val = role_tag or "direct"
     ua = f"bifrost-mcp/{SERVER_VERSION} role={role_val}"
     t0 = time.monotonic()
-    resp = _http_json("POST", url, body=payload, headers={"anthropic-version": "2023-06-01", "User-Agent": ua, "x-bf-prom-role": role_val}, timeout_s=timeout_s)
+    timing: dict[str, int] = {}
+    resp = _http_json(
+        "POST",
+        url,
+        body=payload,
+        headers={"anthropic-version": "2023-06-01", "User-Agent": ua, "x-bf-prom-role": role_val},
+        timeout_s=timeout_s,
+        timing=timing,
+    )
     ms = int((time.monotonic() - t0) * 1000)
 
     stop = resp.get("stop_reason") or ""
@@ -1251,7 +1300,8 @@ def _call_anthropic(
         tok += " cache=unwritten"
     tok += f" out={_safe_int(u.get('output_tokens'))}"
     trunc_tag = " | truncated" if truncated else ""
-    return _CallResult(text, f"[{model} | {ms}ms | {tok}{trunc_tag}]", visible_text=raw_visible, truncated=truncated)
+    dur = _format_timing(ms, queue_ms=queue_ms, timing=timing)
+    return _CallResult(text, f"[{model} | {dur} | {tok}{trunc_tag}]", visible_text=raw_visible, truncated=truncated)
 
 
 def _call_chat(
@@ -1265,6 +1315,7 @@ def _call_chat(
     role_tag: str | None = None,
     images: list[tuple[str, str]] | None = None,
     cache_prefix: str | None = None,
+    queue_ms: int = 0,
 ) -> tuple[str, str]:
     sys_chunks = [c for c in (system, cache_prefix) if c]
     chat_msgs: list[dict[str, Any]] = ([{"role": "system", "content": "\n\n".join(sys_chunks)}] if sys_chunks else []) + [dict(m) for m in msgs]
@@ -1292,7 +1343,15 @@ def _call_chat(
     role_val = role_tag or "direct"
     ua = f"bifrost-mcp/{SERVER_VERSION} role={role_val}"
     t0 = time.monotonic()
-    resp = _http_json("POST", url, body=payload, headers={"User-Agent": ua, "x-bf-prom-role": role_val}, timeout_s=timeout_s)
+    timing: dict[str, int] = {}
+    resp = _http_json(
+        "POST",
+        url,
+        body=payload,
+        headers={"User-Agent": ua, "x-bf-prom-role": role_val},
+        timeout_s=timeout_s,
+        timing=timing,
+    )
     ms = int((time.monotonic() - t0) * 1000)
     raw_choices = resp.get("choices")
     choices = raw_choices if isinstance(raw_choices, list) else []
@@ -1328,7 +1387,8 @@ def _call_chat(
     if reasoning_tok > 0:
         tok += f"/reasoning={reasoning_tok}"
     trunc_tag = " | truncated" if truncated else ""
-    return _CallResult(text, f"[{model} | {ms}ms | {tok}{trunc_tag}]", visible_text=raw_visible, truncated=truncated)
+    dur = _format_timing(ms, queue_ms=queue_ms, timing=timing)
+    return _CallResult(text, f"[{model} | {dur} | {tok}{trunc_tag}]", visible_text=raw_visible, truncated=truncated)
 
 
 def _call_responses(
@@ -1343,6 +1403,7 @@ def _call_responses(
     role_tag: str | None = None,
     images: list[tuple[str, str]] | None = None,
     cache_prefix: str | None = None,
+    queue_ms: int = 0,
 ) -> tuple[str, str]:
     sys_parts = [c for c in (system, cache_prefix) if c]
     non_sys: list[dict[str, Any]] = []
@@ -1384,7 +1445,15 @@ def _call_responses(
     role_val = role_tag or "direct"
     ua = f"bifrost-mcp/{SERVER_VERSION} role={role_val}"
     t0 = time.monotonic()
-    resp = _http_json("POST", url, body=payload, headers={"User-Agent": ua, "x-bf-prom-role": role_val}, timeout_s=timeout_s)
+    timing: dict[str, int] = {}
+    resp = _http_json(
+        "POST",
+        url,
+        body=payload,
+        headers={"User-Agent": ua, "x-bf-prom-role": role_val},
+        timeout_s=timeout_s,
+        timing=timing,
+    )
     ms = int((time.monotonic() - t0) * 1000)
 
     if isinstance(resp.get("output_text"), str) and resp["output_text"]:
@@ -1432,7 +1501,8 @@ def _call_responses(
     if reasoning_tok > 0:
         tok += f"/reasoning={reasoning_tok}"
     trunc_tag = " | truncated" if truncated else ""
-    return _CallResult(text, f"[{model} | {ms}ms | {tok}{trunc_tag}]", visible_text=raw_visible, truncated=truncated)
+    dur = _format_timing(ms, queue_ms=queue_ms, timing=timing)
+    return _CallResult(text, f"[{model} | {dur} | {tok}{trunc_tag}]", visible_text=raw_visible, truncated=truncated)
 
 
 def _resolve_role_fallbacks(role: str | None, primary_model: str, roles_path: str | None = None) -> list[str]:
@@ -1533,23 +1603,25 @@ def tool_ask_model(args: dict[str, Any]) -> str:
             prompt_arg = args.get("prompt")
 
         sem = _get_provider_semaphore(cand_model)
+        q0 = time.monotonic()
         with sem:
+            queue_ms = int((time.monotonic() - q0) * 1000)
             if proto == "anthropic":
                 res = _call_anthropic(
                     cand_model, msgs, eff_system, args.get("max_tokens"), args.get("temperature"), timeout_s,
                     role_tag=used_role, reasoning_effort=effort, images=images,
                     cache_prefix=eff_prefix, enable_turn_cache=bool(thread_id),
-                    cache_ttl=cache_ttl,
+                    cache_ttl=cache_ttl, queue_ms=queue_ms,
                 )
             elif proto == "chat":
                 res = _call_chat(
                     cand_model, msgs, eff_system, effort, args.get("max_tokens"), args.get("temperature"), timeout_s,
-                    role_tag=used_role, images=images, cache_prefix=eff_prefix,
+                    role_tag=used_role, images=images, cache_prefix=eff_prefix, queue_ms=queue_ms,
                 )
             else:
                 res = _call_responses(
                     cand_model, prompt_arg, msgs, eff_system, effort, args.get("max_tokens"), args.get("temperature"), timeout_s,
-                    role_tag=used_role, images=images, cache_prefix=eff_prefix,
+                    role_tag=used_role, images=images, cache_prefix=eff_prefix, queue_ms=queue_ms,
                 )
 
         text, footer = res[0], res[1]

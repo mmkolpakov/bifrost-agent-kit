@@ -1296,6 +1296,191 @@ class TestRolesBenchAndObservability(unittest.TestCase):
                     mcp_server.tool_ask_model({"model": "gw-anthropic/opus", "prompt": "hi"})
                 self.assertIn("role='editor'", str(cm.exception))
 
+    def test_phase_level_latency_attribution_and_streaming_timing(self) -> None:
+        self.assertEqual(mcp_server._format_timing(420), "420ms")
+        self.assertEqual(
+            mcp_server._format_timing(1500, queue_ms=20, timing={"ttfb_ms": 600, "stream_ms": 880}),
+            "1500ms (ttfb=600ms stream=880ms)",
+        )
+        self.assertEqual(
+            mcp_server._format_timing(1500, queue_ms=120, timing={"ttfb_ms": 600, "stream_ms": 0}),
+            "1500ms (q=120ms ttfb=600ms)",
+        )
+
+        # SSE response populates timing['ttfb_ms'] and timing['stream_ms']
+        class _FakeSSEResp:
+            headers = {"Content-Type": "text/event-stream"}
+
+            def __init__(self, lines: list[bytes]) -> None:
+                self._lines = list(lines)
+
+            def readline(self) -> bytes:
+                return self._lines.pop(0) if self._lines else b""
+
+        sse_lines = [
+            b": keepalive\n",
+            b"event: response.output_text.delta\n",
+            b'data: {"type":"response.output_text.delta","delta":"hello"}\n',
+            b"\n",
+            b"event: response.completed\n",
+            b'data: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":5,"output_tokens":2}}}\n',
+            b"\n",
+        ]
+        timing: dict[str, int] = {}
+        t_start = mcp_server.time.monotonic() - 0.05
+        assembled = mcp_server._read_streaming_response(
+            _FakeSSEResp(sse_lines),
+            "http://127.0.0.1:8088/openai/v1/responses",
+            mcp_server.time.monotonic() + 10.0,
+            t_start=t_start,
+            timing=timing,
+        )
+        self.assertEqual(assembled.get("output_text"), "hello")
+        self.assertIn("ttfb_ms", timing)
+        self.assertIn("stream_ms", timing)
+        self.assertGreaterEqual(timing["ttfb_ms"], 0)
+        self.assertGreaterEqual(timing["stream_ms"], 0)
+
+        # End-to-end footer includes ttfb= and stream= when _http_json fills timing
+        def fake_http(_method, _url, body=None, **kw):
+            tdict = kw.get("timing")
+            if isinstance(tdict, dict):
+                tdict["ttfb_ms"] = 310
+                tdict["stream_ms"] = 190
+            return {"status": "completed", "output_text": "timed ok", "usage": {"input_tokens": 10, "output_tokens": 4}}
+
+        with mock.patch.object(mcp_server, "_http_json", side_effect=fake_http):
+            out = mcp_server.tool_ask_model({"model": "gw/probe-m", "prompt": "hi"})
+        self.assertIn("ttfb=310ms stream=190ms", out)
+
+
+class TestInstallClients(unittest.TestCase):
+    def test_four_clients_check_dry_run_install_idempotent_backup_and_uninstall(self) -> None:
+        import io
+        from contextlib import redirect_stdout
+
+        install_clients = _load("install_clients", "install-clients.py")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            # Empty home: --check reports SKIPPED and exits 0; --client all skips missing dirs
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = install_clients.main(["--home", str(home), "--check"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(buf.getvalue().count("[SKIPPED]"), 4)
+
+            # Create all 4 client dirs with pre-existing unrelated settings
+            (home / ".codex").mkdir()
+            (home / ".codex" / "config.toml").write_text('model = "existing"\n', encoding="utf-8")
+            (home / ".claude").mkdir()
+            (home / ".claude" / "settings.json").write_text(
+                json.dumps({"hooks": {"PreToolUse": [{"matcher": "Bash"}]}, "env": {"FOO": "bar"}}) + "\n",
+                encoding="utf-8",
+            )
+            (home / ".qwen").mkdir()
+            (home / ".qwen" / "settings.json").write_text(json.dumps({"theme": "dark"}) + "\n", encoding="utf-8")
+            ag_dir = home / ".gemini" / "antigravity"
+            ag_dir.mkdir(parents=True)
+            (ag_dir / "mcp_config.json").write_text(json.dumps({"mcpServers": {"other": {"command": "x"}}}) + "\n", encoding="utf-8")
+
+            # --check sees MISSING (exit 1)
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = install_clients.main(["--home", str(home), "--check"])
+            self.assertEqual(rc, 1)
+            self.assertEqual(buf.getvalue().count("[MISSING]"), 4)
+
+            # --dry-run does not modify files
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = install_clients.main(["--home", str(home), "--dry-run"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(buf.getvalue().count("[DRY-RUN]"), 4)
+            self.assertNotIn("bifrost", (home / ".codex" / "config.toml").read_text(encoding="utf-8"))
+
+            # Real install writes atomically, preserves existing keys/hooks, and creates .bak-*
+            mcp_bin = str(home / ".local" / "bin" / "bifrost-mcp-server")
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = install_clients.main(["--home", str(home), "--mcp-bin", mcp_bin])
+            self.assertEqual(rc, 0)
+            self.assertEqual(buf.getvalue().count("[UPDATED]"), 4)
+
+            # Verify preservation & backups
+            claude_data = json.loads((home / ".claude" / "settings.json").read_text(encoding="utf-8"))
+            self.assertEqual(claude_data["hooks"]["PreToolUse"][0]["matcher"], "Bash")
+            self.assertEqual(claude_data["env"]["FOO"], "bar")
+            self.assertEqual(claude_data["env"]["ANTHROPIC_BASE_URL"], "http://127.0.0.1:8088/anthropic")
+            self.assertTrue(list((home / ".claude").glob("settings.json.bak-*")))
+
+            ag_data = json.loads((ag_dir / "mcp_config.json").read_text(encoding="utf-8"))
+            self.assertIn("other", ag_data["mcpServers"])
+            self.assertEqual(ag_data["mcpServers"]["bifrost-models"]["command"], mcp_bin)
+
+            # Second run is idempotent -> OK, and --check exits 0
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = install_clients.main(["--home", str(home), "--mcp-bin", mcp_bin, "--check"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(buf.getvalue().count("[OK     ]"), 4)
+
+            # Uninstall removes managed entries cleanly while preserving user keys
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = install_clients.main(["--home", str(home), "--uninstall"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(buf.getvalue().count("[REMOVED]"), 4)
+            claude_after = json.loads((home / ".claude" / "settings.json").read_text(encoding="utf-8"))
+            self.assertEqual(claude_after["env"], {"FOO": "bar"})
+            self.assertIn("PreToolUse", claude_after["hooks"])
+            self.assertNotIn("bifrost-models", json.loads((ag_dir / "mcp_config.json").read_text(encoding="utf-8"))["mcpServers"])
+            self.assertEqual((home / ".codex" / "config.toml").read_text(encoding="utf-8"), 'model = "existing"\n')
+
+            # Blind-review hardening regressions:
+            # 1) Unterminated CODEX_BEGIN raises ValueError instead of truncating config.toml
+            (home / ".codex" / "config.toml").write_text(
+                f'{install_clients.CODEX_BEGIN}\nmodel = "must-not-vanish"\n', encoding="utf-8"
+            )
+            with self.assertRaises(ValueError):
+                install_clients.sync_codex(home, base_url="http://127.0.0.1:8088", mcp_bin=mcp_bin, check=False, dry_run=False, uninstall=True)
+
+            # 2) Partial manual Codex config (only provider table) returns STALE without duplicating tables
+            (home / ".codex" / "config.toml").write_text(
+                '[model_providers.bifrost]\nbase_url = "http://127.0.0.1:8088/openai/v1"\n', encoding="utf-8"
+            )
+            st_partial, _ = install_clients.sync_codex(
+                home, base_url="http://127.0.0.1:8088", mcp_bin=mcp_bin, check=False, dry_run=False, uninstall=False
+            )
+            self.assertEqual(st_partial, "STALE")
+            self.assertEqual((home / ".codex" / "config.toml").read_text(encoding="utf-8").count("[model_providers.bifrost]"), 1)
+
+            # 3) Claude NO_PROXY preserves custom domains and uninstall does not wipe custom ANTHROPIC_BASE_URL
+            (home / ".claude" / "settings.json").write_text(
+                json.dumps({"env": {"NO_PROXY": "corp.local", "ANTHROPIC_BASE_URL": "https://custom.example/anthropic"}}) + "\n",
+                encoding="utf-8",
+            )
+            st_cl_un, _ = install_clients.sync_claude(
+                home, base_url="http://127.0.0.1:8088", check=False, dry_run=False, uninstall=True
+            )
+            self.assertEqual(st_cl_un, "SKIPPED")
+            install_clients.sync_claude(
+                home, base_url="http://127.0.0.1:8088", check=False, dry_run=False, uninstall=False
+            )
+            cl_merged = json.loads((home / ".claude" / "settings.json").read_text(encoding="utf-8"))
+            self.assertEqual(cl_merged["env"]["NO_PROXY"], "corp.local,127.0.0.1,localhost,::1")
+
+            # 4) Antigravity merges env instead of clobbering unrelated env vars
+            (ag_dir / "mcp_config.json").write_text(
+                json.dumps({"mcpServers": {"bifrost-models": {"command": mcp_bin, "env": {"CUSTOM_VAR": "keep"}}}}) + "\n",
+                encoding="utf-8",
+            )
+            install_clients.sync_antigravity(
+                home, base_url="http://127.0.0.1:8088", mcp_bin=mcp_bin, antigravity_config=None, check=False, dry_run=False, uninstall=False
+            )
+            ag_merged = json.loads((ag_dir / "mcp_config.json").read_text(encoding="utf-8"))
+            self.assertEqual(ag_merged["mcpServers"]["bifrost-models"]["env"]["CUSTOM_VAR"], "keep")
+
 
 if __name__ == "__main__":
     unittest.main()
