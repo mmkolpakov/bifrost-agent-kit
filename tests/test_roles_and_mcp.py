@@ -739,7 +739,10 @@ class TestMcpRolesAndAnthropicTruncation(unittest.TestCase):
                 m = body["model"]
                 seen_models.append(m)
                 if m == "gw/primary-critic":
-                    raise RuntimeError("HTTP 525 from http://127.0.0.1:8088/openai/v1/responses: SSL handshake failed")
+                    raise mcp_server.BifrostUpstreamError(
+                        "HTTP 525 from http://127.0.0.1:8088/openai/v1/responses: SSL handshake failed",
+                        status_code=525,
+                    )
                 return {"status": "completed", "output_text": "Recovered on backup", "usage": {"input_tokens": 20, "output_tokens": 5}}
 
             with (
@@ -757,14 +760,18 @@ class TestMcpRolesAndAnthropicTruncation(unittest.TestCase):
 
             def fail_400(_method, _url, body=None, **_kw):
                 seen_400.append(body["model"])
-                raise RuntimeError("HTTP 400 from http://127.0.0.1:8088/openai/v1/responses: invalid_request")
+                raise mcp_server.BifrostUpstreamError(
+                    "HTTP 400 from http://127.0.0.1:8088/openai/v1/responses: invalid_request",
+                    status_code=400,
+                    error_code="invalid_request",
+                )
 
             with (
                 mock.patch.object(mcp_server, "BIFROST_ROLES_PATH", str(rp)),
                 mock.patch.object(mcp_server, "_http_json", side_effect=fail_400),
                 mock.patch.dict(mcp_server._BREAKER_STATE, {}, clear=True),
             ):
-                with self.assertRaises(RuntimeError):
+                with self.assertRaises(mcp_server.BifrostUpstreamError):
                     mcp_server.tool_ask_model({"role": "critic", "prompt": "check"})
             self.assertEqual(seen_400, ["gw/primary-critic"])
 
@@ -972,9 +979,11 @@ class TestRolesBenchAndObservability(unittest.TestCase):
             self.assertIn("[thread=t-warn-quote turns=1]", out)
 
         def fake_trunc(model, *args, **kwargs):
-            return (
+            return mcp_server._CallResult(
                 "partial answer...\n\n[WARNING: response incomplete (status='incomplete'); raise it.]",
                 "[gw/m | 10ms | in=10/cached=0/out=100 | truncated]",
+                visible_text="partial answer...",
+                truncated=True,
             )
 
         with mock.patch.object(mcp_server, "_call_responses", side_effect=fake_trunc):
@@ -1089,9 +1098,10 @@ class TestRolesBenchAndObservability(unittest.TestCase):
                 mock.patch.dict(mcp_server._BREAKER_STATE, {}, clear=True),
             ):
                 # 2 consecutive transient 502s trip circuit breaker on primary
-                mcp_server._record_model_outcome("gw/primary-arch", ok=False, exc=RuntimeError("HTTP 502 bad gateway"))
+                err_502 = mcp_server.BifrostUpstreamError("HTTP 502 bad gateway", status_code=502)
+                mcp_server._record_model_outcome("gw/primary-arch", ok=False, exc=err_502)
                 self.assertFalse(mcp_server._is_model_degraded("gw/primary-arch"))
-                mcp_server._record_model_outcome("gw/primary-arch", ok=False, exc=RuntimeError("HTTP 502 bad gateway"))
+                mcp_server._record_model_outcome("gw/primary-arch", ok=False, exc=err_502)
                 self.assertTrue(mcp_server._is_model_degraded("gw/primary-arch"))
 
                 # New stateless call skips degraded primary and goes straight to healthy fallback
@@ -1107,8 +1117,9 @@ class TestRolesBenchAndObservability(unittest.TestCase):
                 self.assertIn("[fallback: gw/primary-arch -> gw2/backup-arch]", out)
 
                 # All-degraded guard: never fail closed when both primary and fallback are degraded
-                mcp_server._record_model_outcome("gw2/backup-arch", ok=False, exc=RuntimeError("HTTP 503 down"))
-                mcp_server._record_model_outcome("gw2/backup-arch", ok=False, exc=RuntimeError("HTTP 503 down"))
+                err_503 = mcp_server.BifrostUpstreamError("HTTP 503 down", status_code=503)
+                mcp_server._record_model_outcome("gw2/backup-arch", ok=False, exc=err_503)
+                mcp_server._record_model_outcome("gw2/backup-arch", ok=False, exc=err_503)
                 self.assertEqual(
                     mcp_server._order_candidates_for_call(["gw/primary-arch", "gw2/backup-arch"], pinned_primary=False),
                     ["gw/primary-arch", "gw2/backup-arch"],
@@ -1158,6 +1169,132 @@ class TestRolesBenchAndObservability(unittest.TestCase):
             con.close()
             rep = roles_bench.format_observability_report(db, days=7)
             self.assertIn("gw/m1", rep)
+
+    def test_wire_sse_response_failed_502_triggers_fallback_breaker_and_typed_errors(self) -> None:
+        # Exact live Bifrost SSE wire payload that previously broke substring matching (spaced JSON)
+        live_sse_502 = {
+            "type": "response.failed",
+            "is_bifrost_error": False,
+            "status_code": 502,
+            "error": {"code": "upstream_error", "message": "Upstream service temporarily unavailable"},
+        }
+        with self.assertRaises(mcp_server.BifrostUpstreamError) as cm:
+            mcp_server._assemble_sse("responses", [("response.failed", live_sse_502)])
+        self.assertEqual(cm.exception.status_code, 502)
+        self.assertEqual(cm.exception.error_code, "upstream_error")
+        self.assertTrue(cm.exception.transient)
+        self.assertTrue(mcp_server._is_transient_fallback_error(cm.exception))
+        self.assertEqual(mcp_server._extract_http_status(cm.exception), 502)
+
+        # Full 520-529 range & error_code="overloaded" are transient; unknown RuntimeError is NOT transient (0, not 503!)
+        for code in (429, 500, 502, 503, 504, 520, 521, 523, 528, 529):
+            e = mcp_server.BifrostUpstreamError("fail", status_code=code)
+            self.assertTrue(mcp_server._is_transient_fallback_error(e), f"code {code} should be transient")
+        e_ov = mcp_server.BifrostUpstreamError("overloaded", status_code=None, error_code="overloaded_error")
+        self.assertTrue(mcp_server._is_transient_fallback_error(e_ov))
+        self.assertEqual(mcp_server._extract_http_status(e_ov), 503)
+        # Nested response.error.status_code=503 must also classify as transient
+        with self.assertRaises(mcp_server.BifrostUpstreamError) as cm_nested:
+            mcp_server._assemble_sse("responses", [("response.failed", {"type": "response.failed", "response": {"error": {"status_code": 503, "code": "custom_unavailable"}}})])
+        self.assertEqual(cm_nested.exception.status_code, 503)
+        self.assertTrue(cm_nested.exception.transient)
+        # Mid-stream IncompleteRead / ConnectionResetError must wrap into transient BifrostUpstreamError
+        import http.client
+        with mock.patch.object(mcp_server._DIRECT_OPENER, "open", side_effect=http.client.IncompleteRead(b"partial")):
+            with self.assertRaises(mcp_server.BifrostUpstreamError) as cm_stream:
+                mcp_server._http_json("POST", "http://127.0.0.1:8088/openai/v1/responses", body={"model": "gw/m", "stream": True})
+            self.assertTrue(cm_stream.exception.transient)
+            self.assertEqual(mcp_server._extract_http_status(cm_stream.exception), 503)
+        e_400 = mcp_server.BifrostUpstreamError("bad req", status_code=400, error_code="invalid_request")
+        self.assertFalse(mcp_server._is_transient_fallback_error(e_400))
+        e_plain = RuntimeError("unexpected local bug")
+        self.assertFalse(mcp_server._is_transient_fallback_error(e_plain))
+        self.assertEqual(mcp_server._extract_http_status(e_plain), 0)
+
+        # End-to-end: SSE 502 on primary trips fallback AND increments breaker cleanly
+        with tempfile.TemporaryDirectory() as tmp:
+            rp = Path(tmp) / "roles.json"
+            hp = Path(tmp) / "health.json"
+            rp.write_text(
+                json.dumps({
+                    "schema_version": 1,
+                    "roles": {
+                        "architect": {
+                            "model": "gw/primary-arch",
+                            "fallback_models": ["gw2/backup-arch"],
+                        }
+                    },
+                }),
+                encoding="utf-8",
+            )
+            calls: list[str] = []
+
+            def fake_http(_method, _url, body=None, **_kw):
+                m = body["model"]
+                calls.append(m)
+                if m == "gw/primary-arch":
+                    mcp_server._assemble_sse("responses", [("response.failed", live_sse_502)])
+                return {"status": "completed", "output_text": "backup ok", "usage": {"input_tokens": 10, "output_tokens": 4}}
+
+            with (
+                mock.patch.object(mcp_server, "BIFROST_ROLES_PATH", str(rp)),
+                mock.patch.object(mcp_server, "BIFROST_HEALTH_PATH", str(hp)),
+                mock.patch.object(mcp_server, "_http_json", side_effect=fake_http),
+                mock.patch.dict(mcp_server._BREAKER_STATE, {}, clear=True),
+            ):
+                out1 = mcp_server.tool_ask_model({"role": "architect", "prompt": "p1"})
+                out2 = mcp_server.tool_ask_model({"role": "architect", "prompt": "p2"})
+                out3 = mcp_server.tool_ask_model({"role": "architect", "prompt": "p3"})
+            self.assertIn("[fallback: gw/primary-arch -> gw2/backup-arch]", out1)
+            self.assertIn("[fallback: gw/primary-arch -> gw2/backup-arch]", out2)
+            self.assertIn("[fallback: gw/primary-arch -> gw2/backup-arch]", out3)
+            # Call 3 skips primary completely after 2 consecutive SSE 502s!
+            self.assertEqual(calls, ["gw/primary-arch", "gw2/backup-arch", "gw/primary-arch", "gw2/backup-arch", "gw2/backup-arch"])
+
+    def test_role_nudge_hint_strict_roles_and_thread_id_newline_rejection(self) -> None:
+        # _THREAD_ID_RE uses \A...\Z (never admits trailing newline) and rejects embedded newlines
+        self.assertIsNone(mcp_server._THREAD_ID_RE.match("valid-id\n"))
+        with self.assertRaises(ValueError):
+            mcp_server._validate_thread_id("valid\nid")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            rp = Path(tmp) / "roles.json"
+            rp.write_text(
+                json.dumps({
+                    "schema_version": 1,
+                    "roles": {
+                        "editor": {
+                            "model": "gw-anthropic/opus",
+                            "fallback_models": ["gw2-anthropic/opus"],
+                        }
+                    },
+                }),
+                encoding="utf-8",
+            )
+            fake_anth = {
+                "content": [{"type": "text", "text": "ok"}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 10, "output_tokens": 5},
+            }
+            with (
+                mock.patch.object(mcp_server, "BIFROST_ROLES_PATH", str(rp)),
+                mock.patch.object(mcp_server, "_http_json", return_value=fake_anth),
+                mock.patch.dict(os.environ, {"BIFROST_MCP_STRICT_ROLES": "0"}),
+            ):
+                # Matching primary or fallback model appends helpful role hint without breaking ad-hoc probes
+                out = mcp_server.tool_ask_model({"model": "gw2-anthropic/opus", "prompt": "hi"})
+                self.assertIn("[hint: matches role=editor; pass role='editor' for auto-fallback & SLO]", out)
+                # Unknown probe model gets no spurious hint
+                out_probe = mcp_server.tool_ask_model({"model": "gw-anthropic/other-probe", "prompt": "hi"})
+                self.assertNotIn("[hint: matches role=", out_probe)
+
+            with (
+                mock.patch.object(mcp_server, "BIFROST_ROLES_PATH", str(rp)),
+                mock.patch.dict(os.environ, {"BIFROST_MCP_STRICT_ROLES": "1"}),
+            ):
+                with self.assertRaises(ValueError) as cm:
+                    mcp_server.tool_ask_model({"model": "gw-anthropic/opus", "prompt": "hi"})
+                self.assertIn("role='editor'", str(cm.exception))
 
 
 if __name__ == "__main__":

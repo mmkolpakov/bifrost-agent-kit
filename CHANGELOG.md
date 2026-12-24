@@ -2,6 +2,13 @@
 
 All notable changes to `bifrost-agent-kit` are documented in this file.
 
+## [1.7.1] - 2026-12-24
+
+- **Typed upstream errors (zero regex scraping):** replaced string/regex parsing in `bifrost-mcp-server.py` with `BifrostUpstreamError(status_code, error_code, transient, payload)` raised directly from `_http_json` and `_assemble_sse`. Fixes the live SSE `response.failed` `"status_code": 502` spacing bug, covers full `520–529` + `upstream_error`/`overloaded` transient codes, and removes the unsafe `503` unknown-status default.
+- **Typed truncation result:** introduced `_CallResult(display_text, footer, visible_text=..., truncated=bool)` and removed footer-suffix sniffing and warning-stripping regexes; tightened `_THREAD_ID_RE` to `\A...\Z`.
+- **Role-nudge ergonomics (zero regex):** `ask_model` looks up explicit `model=` against `roles.json` and emits `[hint: matches role=<name>; pass role='<name>' for auto-fallback & SLO]`, plus opt-in `BIFROST_MCP_STRICT_ROLES=1` to reject hardcoded `model=` calls.
+- **Prod blind-review guardrail:** updated `presets/skills/AGENTS-skills-guardrail.md` so `Prod` release checks require raw code/diffs via `askit handoff --view blind` (disqualifying summary-only `PASS` verdicts).
+
 ## [1.7.0] - 2026-12-24
 
 - **F1 (Anthropic prompt caching):** placed `cache_prefix` static-first (before dynamic `system` text) in `bifrost-mcp-server.py`, added optional `cache_ttl` (`"5m"` | `"1h"`) on `ask_model` / `compare_models`, and added a `cache=unwritten` diagnostic token when a prefix is supplied yet neither read nor created.

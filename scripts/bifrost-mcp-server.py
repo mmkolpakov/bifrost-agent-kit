@@ -6,12 +6,14 @@ from __future__ import annotations
 import base64
 from collections import OrderedDict
 import concurrent.futures
+import http.client
 import importlib.util
 import json
 import os
 import re
 import sqlite3
 import socket
+import ssl
 import statistics
 import subprocess
 import sys
@@ -109,15 +111,122 @@ CHAT_PROVIDERS = {
 }
 
 SERVER_NAME = "bifrost-models"
-SERVER_VERSION = "1.7.2"
+SERVER_VERSION = "1.7.3"
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
 MAX_THREADS = 64
 MAX_THREAD_TURNS = 40
-_THREAD_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
-_TRANSIENT_HTTP_RE = re.compile(r"\bHTTP (429|500|502|503|504|520|522|524|525|529)\b")
-_HTTP_STATUS_RE = re.compile(r"\bHTTP (\d{3})\b")
-_WARNING_SUFFIX_RE = re.compile(r"\n*\[\s*WARNING:[^\]]*\]\s*$")
-_THINKING_ONLY_RE = re.compile(r"^\(only thinking tokens before stop_reason=.*?\)\s*", re.DOTALL)
+_THREAD_ID_RE = re.compile(r"\A[A-Za-z0-9_.:-]{1,64}\Z")
+_TRANSIENT_STATUS_CODES = frozenset({429, 500, 502, 503, 504}) | frozenset(range(520, 530))
+_TRANSIENT_ERROR_CODES = frozenset({
+    "upstream_error",
+    "overloaded",
+    "overloaded_error",
+    "server_error",
+    "rate_limit_exceeded",
+    "service_unavailable",
+    "timeout",
+    "connection_error",
+})
+
+
+def _is_transient_status_or_code(status_code: int | None, error_code: str | None) -> bool:
+    if status_code is not None:
+        if status_code in _TRANSIENT_STATUS_CODES:
+            return True
+        if 400 <= status_code < 500:
+            return False
+    if error_code and error_code.strip().lower() in _TRANSIENT_ERROR_CODES:
+        return True
+    return False
+
+
+class BifrostUpstreamError(RuntimeError):
+    """Typed HTTP/SSE/transport failure carrying structured status & transience (no regex scraping)."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        error_code: str | None = None,
+        transient: bool | None = None,
+        payload: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.error_code = error_code
+        self.payload = payload
+        self.transient = (
+            _is_transient_status_or_code(status_code, error_code)
+            if transient is None
+            else bool(transient)
+        )
+
+
+class _CallResult(tuple):
+    """2-tuple `(display_text, footer)` carrying structured `visible_text` and `truncated` bool."""
+
+    visible_text: str
+    truncated: bool
+
+    def __new__(
+        cls,
+        display_text: str,
+        footer: str,
+        *,
+        visible_text: str = "",
+        truncated: bool = False,
+    ) -> _CallResult:
+        obj = super().__new__(cls, (display_text, footer))
+        obj.visible_text = visible_text
+        obj.truncated = bool(truncated)
+        return obj
+
+
+def _extract_error_fields(data: dict[str, Any]) -> tuple[int | None, str | None]:
+    """Extract `(status_code, error_code)` directly from a parsed JSON error dict."""
+    status_code: int | None = None
+    err_obj = data.get("error") if isinstance(data.get("error"), dict) else {}
+    resp_obj = data.get("response") if isinstance(data.get("response"), dict) else {}
+    resp_err = resp_obj.get("error") if isinstance(resp_obj.get("error"), dict) else {}
+
+    for cand in (
+        data.get("status_code"),
+        err_obj.get("status_code"),
+        resp_obj.get("status_code"),
+        resp_err.get("status_code"),
+    ):
+        if isinstance(cand, int) and not isinstance(cand, bool) and 100 <= cand <= 599:
+            status_code = cand
+            break
+        if isinstance(cand, str) and cand.strip().isdigit():
+            val = int(cand.strip())
+            if 100 <= val <= 599:
+                status_code = val
+                break
+
+    error_code: str | None = None
+    for cand in (
+        err_obj.get("code"),
+        err_obj.get("type"),
+        resp_err.get("code"),
+        resp_err.get("type"),
+        data.get("code"),
+    ):
+        if isinstance(cand, str) and cand.strip():
+            error_code = cand.strip()
+            break
+    return status_code, error_code
+
+
+def _raise_sse_error(data: dict[str, Any]) -> None:
+    status_code, error_code = _extract_error_fields(data)
+    raise BifrostUpstreamError(
+        f"Streaming error: {json.dumps(data, ensure_ascii=False)}",
+        status_code=status_code,
+        error_code=error_code,
+        payload=data,
+    )
 
 DEFAULT_SERVER_INSTRUCTIONS = (
     f"Local stdio MCP bridge to Bifrost ({BIFROST_BASE_URL}). "
@@ -173,13 +282,11 @@ def _get_provider_semaphore(model: str) -> threading.BoundedSemaphore:
 def _extract_http_status(exc: Exception) -> int:
     if isinstance(exc, (TimeoutError, socket.timeout)):
         return 504
-    m = _HTTP_STATUS_RE.search(str(exc))
-    if m:
-        return int(m.group(1))
-    m2 = re.search(r'"status_code"\s*:\s*(\d{3})', str(exc))
-    if m2:
-        return int(m2.group(1))
-    return 503
+    if isinstance(exc, BifrostUpstreamError):
+        if exc.status_code:
+            return int(exc.status_code)
+        return 503 if exc.transient else 0
+    return 0
 
 
 def _is_model_degraded(slug: str, now_ts: float | None = None) -> bool:
@@ -292,8 +399,8 @@ TOOLS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "model": {"type": "string", "description": "Model slug including provider prefix, e.g. '<provider>/<model>' (optional if 'role' is set)."},
-                "role": {"type": "string", "description": "Abstract role name from ~/.config/bifrost/roles.json (e.g. 'scout', 'worker', 'critic', 'auditor', 'architect', 'editor')."},
+                "model": {"type": "string", "description": "Ad-hoc probe only: explicit '<provider>/<model>' slug. Prefer 'role' for automatic fallback_models, circuit breaking, and role SLO telemetry."},
+                "role": {"type": "string", "description": "Preferred: abstract role name from ~/.config/bifrost/roles.json (e.g. 'scout', 'worker', 'critic', 'auditor', 'architect', 'editor')."},
                 "prompt": {"type": "string", "description": "Single user prompt (used if messages is omitted)."},
                 "messages": {
                     "type": "array",
@@ -347,8 +454,8 @@ TOOLS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "models": {"type": "array", "items": {"type": "string"}, "minItems": 2, "maxItems": 6},
-                "roles": {"type": "array", "items": {"type": "string"}, "minItems": 2, "maxItems": 6, "description": "Abstract role names from ~/.config/bifrost/roles.json (alternative to 'models')."},
+                "models": {"type": "array", "items": {"type": "string"}, "minItems": 2, "maxItems": 6, "description": "Ad-hoc probe only: explicit model slugs. Prefer 'roles' for automatic fallback and role telemetry."},
+                "roles": {"type": "array", "items": {"type": "string"}, "minItems": 2, "maxItems": 6, "description": "Preferred: abstract role names from ~/.config/bifrost/roles.json."},
                 "prompt": {"type": "string"},
                 "system": {"type": "string"},
                 "cache_prefix": {
@@ -467,9 +574,30 @@ def _http_json(
             err_body = exc.read().decode("utf-8", errors="replace")[:2000]
         except Exception:
             pass
-        raise RuntimeError(f"HTTP {exc.code} from {url}: {err_body or exc.reason}") from None
-    except urllib.error.URLError as exc:
-        raise RuntimeError(f"Connection error calling {url}: {exc.reason}") from None
+        parsed_err: dict[str, Any] | None = None
+        err_code: str | None = None
+        if err_body.lstrip().startswith("{"):
+            try:
+                raw_parsed = json.loads(err_body)
+                if isinstance(raw_parsed, dict):
+                    parsed_err = raw_parsed
+                    _, err_code = _extract_error_fields(raw_parsed)
+            except Exception:
+                pass
+        raise BifrostUpstreamError(
+            f"HTTP {exc.code} from {url}: {err_body or exc.reason}",
+            status_code=int(exc.code),
+            error_code=err_code,
+            payload=parsed_err,
+        ) from None
+    except (urllib.error.URLError, http.client.HTTPException, ConnectionError, ssl.SSLError) as exc:
+        reason = getattr(exc, "reason", exc)
+        raise BifrostUpstreamError(
+            f"Connection error calling {url}: {reason}",
+            status_code=None,
+            error_code="connection_error",
+            transient=True,
+        ) from None
 
 
 def _set_response_socket_timeout(resp: Any, timeout_s: float) -> None:
@@ -535,7 +663,7 @@ def _assemble_sse(protocol: str, events: list[tuple[str, dict[str, Any]]]) -> di
         for raw_event, data in events:
             event = _effective_sse_event(raw_event, data)
             if event == "error":
-                raise RuntimeError(f"Streaming error: {json.dumps(data, ensure_ascii=False)}")
+                _raise_sse_error(data)
             if event == "message_start":
                 usage.update(_as_dict(_as_dict(data.get("message")).get("usage")))
             elif event == "content_block_start":
@@ -565,7 +693,7 @@ def _assemble_sse(protocol: str, events: list[tuple[str, dict[str, Any]]]) -> di
         for raw_event, data in events:
             event = _effective_sse_event(raw_event, data)
             if event == "error":
-                raise RuntimeError(f"Streaming error: {json.dumps(data, ensure_ascii=False)}")
+                _raise_sse_error(data)
             choices = data.get("choices")
             choice = _as_dict(choices[0]) if isinstance(choices, list) and choices else {}
             delta = _as_dict(choice.get("delta"))
@@ -584,7 +712,7 @@ def _assemble_sse(protocol: str, events: list[tuple[str, dict[str, Any]]]) -> di
     for raw_event, data in events:
         event = _effective_sse_event(raw_event, data)
         if event in ("error", "response.failed"):
-            raise RuntimeError(f"Streaming error: {json.dumps(data, ensure_ascii=False)}")
+            _raise_sse_error(data)
         if event == "response.output_text.delta" and isinstance(data.get("delta"), str):
             parts.append(data["delta"])
         if event in ("response.completed", "response.incomplete") and isinstance(data.get("response"), dict):
@@ -986,10 +1114,10 @@ def _has_thread_history(thread_id: str | None, model: str) -> bool:
         return bool(state and state.get("history"))
 
 
-def _sanitize_truncated_for_thread(text: str) -> str:
-    """Strip warning boilerplate from a truncated reply so Turn N+1 retains clean continuity."""
-    cleaned = _WARNING_SUFFIX_RE.sub("", text or "").strip()
-    if _THINKING_ONLY_RE.match(cleaned) or not cleaned:
+def _sanitize_truncated_for_thread(visible_text: str) -> str:
+    """Format clean raw visible text from a truncated turn for thread continuity (no regex)."""
+    cleaned = (visible_text or "").strip()
+    if not cleaned:
         return "[TRUNCATED: output budget exhausted before visible output]"
     if len(cleaned) > 16000:
         cleaned = cleaned[:16000].rstrip() + "..."
@@ -1093,7 +1221,8 @@ def _call_anthropic(
     ms = int((time.monotonic() - t0) * 1000)
 
     stop = resp.get("stop_reason") or ""
-    text = _extract_text_blocks(resp.get("content"))
+    raw_visible = _extract_text_blocks(resp.get("content"))
+    text = raw_visible
     truncated = False
     if not text and isinstance(resp.get("content"), list):
         thinking_parts = [
@@ -1104,7 +1233,7 @@ def _call_anthropic(
         if thinking_parts:
             truncated = True
             text = f"(only thinking tokens before stop_reason={stop or 'unknown'!r}; raise max_tokens above {eff_max_tokens})\n\n" + "".join(thinking_parts)[:1500]
-    if stop == "max_tokens" and "stop_reason=" not in text:
+    if stop == "max_tokens" and not (not raw_visible and truncated):
         truncated = True
         prefix = f"{text.rstrip()}\n\n" if text.strip() else ""
         text = f"{prefix}[WARNING: output truncated at stop_reason='max_tokens' (max_tokens={eff_max_tokens}); thinking + text exhausted the budget — raise max_tokens.]"
@@ -1122,7 +1251,7 @@ def _call_anthropic(
         tok += " cache=unwritten"
     tok += f" out={_safe_int(u.get('output_tokens'))}"
     trunc_tag = " | truncated" if truncated else ""
-    return text, f"[{model} | {ms}ms | {tok}{trunc_tag}]"
+    return _CallResult(text, f"[{model} | {ms}ms | {tok}{trunc_tag}]", visible_text=raw_visible, truncated=truncated)
 
 
 def _call_chat(
@@ -1169,7 +1298,8 @@ def _call_chat(
     choices = raw_choices if isinstance(raw_choices, list) else []
     first_choice = _as_dict(choices[0]) if choices else {}
     finish_reason = str(first_choice.get("finish_reason") or "")
-    text = _extract_text_blocks(_as_dict(first_choice.get("message")).get("content")) if first_choice else ""
+    raw_visible = _extract_text_blocks(_as_dict(first_choice.get("message")).get("content")) if first_choice else ""
+    text = raw_visible
     u = _as_dict(resp.get("usage"))
     cached = _safe_int(_as_dict(u.get("prompt_tokens_details")).get("cached_tokens"))
     out_tok = _safe_int(u.get("completion_tokens"))
@@ -1198,7 +1328,7 @@ def _call_chat(
     if reasoning_tok > 0:
         tok += f"/reasoning={reasoning_tok}"
     trunc_tag = " | truncated" if truncated else ""
-    return text, f"[{model} | {ms}ms | {tok}{trunc_tag}]"
+    return _CallResult(text, f"[{model} | {ms}ms | {tok}{trunc_tag}]", visible_text=raw_visible, truncated=truncated)
 
 
 def _call_responses(
@@ -1258,7 +1388,7 @@ def _call_responses(
     ms = int((time.monotonic() - t0) * 1000)
 
     if isinstance(resp.get("output_text"), str) and resp["output_text"]:
-        text = resp["output_text"]
+        raw_visible = resp["output_text"]
     else:
         parts = []
         for item in resp.get("output") or []:
@@ -1266,7 +1396,8 @@ def _call_responses(
                 chunk = _extract_text_blocks(item.get("content"))
                 if chunk:
                     parts.append(chunk)
-        text = "\n".join(parts)
+        raw_visible = "\n".join(parts)
+    text = raw_visible
 
     u = _as_dict(resp.get("usage"))
     cached = _safe_int(_as_dict(u.get("input_tokens_details")).get("cached_tokens"))
@@ -1301,7 +1432,7 @@ def _call_responses(
     if reasoning_tok > 0:
         tok += f"/reasoning={reasoning_tok}"
     trunc_tag = " | truncated" if truncated else ""
-    return text, f"[{model} | {ms}ms | {tok}{trunc_tag}]"
+    return _CallResult(text, f"[{model} | {ms}ms | {tok}{trunc_tag}]", visible_text=raw_visible, truncated=truncated)
 
 
 def _resolve_role_fallbacks(role: str | None, primary_model: str, roles_path: str | None = None) -> list[str]:
@@ -1323,23 +1454,53 @@ def _resolve_role_fallbacks(role: str | None, primary_model: str, roles_path: st
     return out
 
 
+def _strict_roles_enabled() -> bool:
+    return os.environ.get("BIFROST_MCP_STRICT_ROLES", "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _find_matching_role(model: str, roles_path: str | None = None) -> str | None:
+    """Return the configured role name whose primary or fallback model matches `model` (exact lookup)."""
+    target = (model or "").strip()
+    if not target:
+        return None
+    roles = _load_roles(roles_path, strict=False)
+    for rname in sorted(roles):
+        spec = roles[rname]
+        if isinstance(spec, dict) and str(spec.get("model") or "").strip() == target:
+            return rname
+    for rname in sorted(roles):
+        spec = roles[rname]
+        if isinstance(spec, dict) and isinstance(spec.get("fallback_models"), list):
+            if any(isinstance(fb, str) and fb.strip() == target for fb in spec["fallback_models"]):
+                return rname
+    return None
+
+
 def _is_transient_fallback_error(exc: Exception) -> bool:
     if isinstance(exc, (TimeoutError, socket.timeout)):
         return True
-    if not isinstance(exc, RuntimeError):
-        return False
-    msg = str(exc)
-    if "Connection error calling" in msg:
-        return True
-    if _TRANSIENT_HTTP_RE.search(msg):
-        return True
-    if any(tok in msg for tok in ('"status_code":429', '"status_code":502', '"status_code":503', '"status_code":504', '"status_code":525')):
-        return True
+    if isinstance(exc, BifrostUpstreamError):
+        return exc.transient
     return False
 
 
 def tool_ask_model(args: dict[str, Any]) -> str:
     primary_model, effort, used_role = _resolve_target(args.get("model"), args.get("role"), args.get("reasoning_effort"))
+    matched_role: str | None = None
+    if used_role is None:
+        matched_role = _find_matching_role(primary_model)
+        if _strict_roles_enabled():
+            roles = _load_roles(strict=False)
+            avail = ", ".join(sorted(roles)) or "(none configured)"
+            if matched_role:
+                raise ValueError(
+                    f"BIFROST_MCP_STRICT_ROLES=1: model {primary_model!r} maps to role={matched_role!r}; "
+                    f"pass role={matched_role!r} instead of explicit 'model' (available roles: {avail})."
+                )
+            raise ValueError(
+                f"BIFROST_MCP_STRICT_ROLES=1: explicit model={primary_model!r} is disabled; "
+                f"pass 'role' instead (available roles: {avail})."
+            )
     new_msgs = _normalize_messages(args.get("prompt"), args.get("messages"))
     if not new_msgs:
         raise ValueError("Provide either 'prompt' or a non-empty 'messages' array.")
@@ -1374,26 +1535,28 @@ def tool_ask_model(args: dict[str, Any]) -> str:
         sem = _get_provider_semaphore(cand_model)
         with sem:
             if proto == "anthropic":
-                text, footer = _call_anthropic(
+                res = _call_anthropic(
                     cand_model, msgs, eff_system, args.get("max_tokens"), args.get("temperature"), timeout_s,
                     role_tag=used_role, reasoning_effort=effort, images=images,
                     cache_prefix=eff_prefix, enable_turn_cache=bool(thread_id),
                     cache_ttl=cache_ttl,
                 )
             elif proto == "chat":
-                text, footer = _call_chat(
+                res = _call_chat(
                     cand_model, msgs, eff_system, effort, args.get("max_tokens"), args.get("temperature"), timeout_s,
                     role_tag=used_role, images=images, cache_prefix=eff_prefix,
                 )
             else:
-                text, footer = _call_responses(
+                res = _call_responses(
                     cand_model, prompt_arg, msgs, eff_system, effort, args.get("max_tokens"), args.get("temperature"), timeout_s,
                     role_tag=used_role, images=images, cache_prefix=eff_prefix,
                 )
 
-        is_truncated = footer.endswith(" | truncated]")
+        text, footer = res[0], res[1]
+        is_truncated = bool(getattr(res, "truncated", False))
+        visible_text = getattr(res, "visible_text", text)
         if thread_id and (text or is_truncated):
-            commit_text = _sanitize_truncated_for_thread(text) if is_truncated else text
+            commit_text = _sanitize_truncated_for_thread(visible_text) if is_truncated else text
             turns = _thread_commit(thread_id, cand_model, eff_system, eff_prefix, new_msgs, commit_text)
             trunc_meta = " truncated=true" if is_truncated else ""
             footer = f"[thread={thread_id} turns={turns}{trunc_meta}] {footer}"
@@ -1401,6 +1564,8 @@ def tool_ask_model(args: dict[str, Any]) -> str:
             footer = f"[fallback: {primary_model} -> {cand_model}] {footer}"
         if used_role:
             footer = f"[role={used_role}] {footer}"
+        elif matched_role:
+            footer = f"{footer} [hint: matches role={matched_role}; pass role='{matched_role}' for auto-fallback & SLO]"
         return f"{text.strip() if text else '(empty response)'}\n\n{footer}"
 
     last_exc: Exception | None = None
