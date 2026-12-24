@@ -9,6 +9,7 @@ import concurrent.futures
 import http.client
 import importlib.util
 import json
+import math
 import os
 import re
 import sqlite3
@@ -55,6 +56,21 @@ CODEX_DIR = os.path.dirname(CODEX_CONFIG_PATH)
 DEFAULT_ANTHROPIC_MAX_TOKENS = 24576
 DEFAULT_ANTHROPIC_HIGH_MAX_TOKENS = 40960
 DEFAULT_TIMEOUT_S = 300
+MIN_TIMEOUT_S = 10
+MAX_TIMEOUT_S = 3600
+
+
+def _parse_nonneg_float(raw: str | None, default: float = 0.0, hi: float = float(MAX_TIMEOUT_S)) -> float:
+    try:
+        val = float((raw or "").strip())
+    except ValueError:
+        return default
+    if not math.isfinite(val) or val < 0:
+        return default
+    return min(val, hi)
+
+
+DEFAULT_STREAM_IDLE_TIMEOUT_S = _parse_nonneg_float(os.environ.get("BIFROST_STREAM_IDLE_TIMEOUT_S"), default=0.0)
 
 
 def _parse_bounded_int(raw: str | None, default: int, lo: int = 1, hi: int = 32) -> int:
@@ -111,7 +127,7 @@ CHAT_PROVIDERS = {
 }
 
 SERVER_NAME = "bifrost-models"
-SERVER_VERSION = "1.8.0"
+SERVER_VERSION = "1.9.1"
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
 MAX_THREADS = 64
 MAX_THREAD_TURNS = 40
@@ -482,6 +498,11 @@ TOOLS: list[dict[str, Any]] = [
                 "reasoning_effort": {"type": "string", "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max"]},
                 "max_tokens": {"type": "integer"},
                 "timeout_s": {"type": "integer", "default": DEFAULT_TIMEOUT_S},
+                "min_quorum": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Minimum successful responses required for quorum_met=true (defaults to all requested targets, fail-closed).",
+                },
             },
             "required": ["prompt"],
             "additionalProperties": False,
@@ -553,6 +574,7 @@ def _http_json(
     headers: dict[str, str] | None = None,
     timeout_s: int = 180,
     timing: dict[str, int] | None = None,
+    idle_timeout_s: float = DEFAULT_STREAM_IDLE_TIMEOUT_S,
 ) -> dict[str, Any]:
     streaming = bool(body and body.get("stream") is True)
     req_headers = {"Accept": "text/event-stream, application/json" if streaming else "application/json"}
@@ -575,7 +597,9 @@ def _http_json(
                     timing["ttfb_ms"] = max(0, int((t_hdr - t_start) * 1000))
                     timing["stream_ms"] = max(0, int((now_end - t_hdr) * 1000))
                 return json.loads(raw.decode("utf-8", errors="replace"))
-            return _read_streaming_response(resp, url, deadline, t_start=t_start, timing=timing)
+            return _read_streaming_response(
+                resp, url, deadline, t_start=t_start, timing=timing, idle_timeout_s=idle_timeout_s
+            )
     except urllib.error.HTTPError as exc:
         err_body = ""
         try:
@@ -749,6 +773,7 @@ def _read_streaming_response(
     *,
     t_start: float | None = None,
     timing: dict[str, int] | None = None,
+    idle_timeout_s: float = DEFAULT_STREAM_IDLE_TIMEOUT_S,
 ) -> dict[str, Any]:
     protocol = _stream_protocol(url)
     hdrs = getattr(resp, "headers", None)
@@ -764,7 +789,8 @@ def _read_streaming_response(
         if remaining <= 0:
             _flush_sse_event(event_name, data_lines, events)
             return _stream_timeout_result(protocol, _assemble_sse(protocol, events))
-        _set_response_socket_timeout(resp, min(120.0, remaining))
+        sock_timeout = min(idle_timeout_s, remaining) if idle_timeout_s > 0 else remaining
+        _set_response_socket_timeout(resp, sock_timeout)
         try:
             line = resp.readline()
         except (socket.timeout, TimeoutError):
@@ -1184,6 +1210,7 @@ def _call_anthropic(
     enable_turn_cache: bool = False,
     cache_ttl: str | None = None,
     queue_ms: int = 0,
+    idle_timeout_s: float = DEFAULT_STREAM_IDLE_TIMEOUT_S,
 ) -> tuple[str, str]:
     sys_parts = [system] if system else []
     anth_msgs: list[dict[str, Any]] = []
@@ -1266,6 +1293,7 @@ def _call_anthropic(
         headers={"anthropic-version": "2023-06-01", "User-Agent": ua, "x-bf-prom-role": role_val},
         timeout_s=timeout_s,
         timing=timing,
+        idle_timeout_s=idle_timeout_s,
     )
     ms = int((time.monotonic() - t0) * 1000)
 
@@ -1316,6 +1344,7 @@ def _call_chat(
     images: list[tuple[str, str]] | None = None,
     cache_prefix: str | None = None,
     queue_ms: int = 0,
+    idle_timeout_s: float = DEFAULT_STREAM_IDLE_TIMEOUT_S,
 ) -> tuple[str, str]:
     sys_chunks = [c for c in (system, cache_prefix) if c]
     chat_msgs: list[dict[str, Any]] = ([{"role": "system", "content": "\n\n".join(sys_chunks)}] if sys_chunks else []) + [dict(m) for m in msgs]
@@ -1351,6 +1380,7 @@ def _call_chat(
         headers={"User-Agent": ua, "x-bf-prom-role": role_val},
         timeout_s=timeout_s,
         timing=timing,
+        idle_timeout_s=idle_timeout_s,
     )
     ms = int((time.monotonic() - t0) * 1000)
     raw_choices = resp.get("choices")
@@ -1404,6 +1434,7 @@ def _call_responses(
     images: list[tuple[str, str]] | None = None,
     cache_prefix: str | None = None,
     queue_ms: int = 0,
+    idle_timeout_s: float = DEFAULT_STREAM_IDLE_TIMEOUT_S,
 ) -> tuple[str, str]:
     sys_parts = [c for c in (system, cache_prefix) if c]
     non_sys: list[dict[str, Any]] = []
@@ -1453,6 +1484,7 @@ def _call_responses(
         headers={"User-Agent": ua, "x-bf-prom-role": role_val},
         timeout_s=timeout_s,
         timing=timing,
+        idle_timeout_s=idle_timeout_s,
     )
     ms = int((time.monotonic() - t0) * 1000)
 
@@ -1503,6 +1535,37 @@ def _call_responses(
     trunc_tag = " | truncated" if truncated else ""
     dur = _format_timing(ms, queue_ms=queue_ms, timing=timing)
     return _CallResult(text, f"[{model} | {dur} | {tok}{trunc_tag}]", visible_text=raw_visible, truncated=truncated)
+
+
+def _resolve_role_timeouts(role: str | None, roles_path: str | None = None) -> tuple[int | None, float | None]:
+    """Return optional bounded `(timeout_s, stream_idle_timeout_s)` configured for `role` in roles.json."""
+    if not role:
+        return None, None
+    roles = _load_roles(roles_path, strict=False)
+    spec = roles.get(role)
+    if not isinstance(spec, dict):
+        return None, None
+    t_raw = spec.get("timeout_s")
+    role_timeout = (
+        int(t_raw)
+        if isinstance(t_raw, int) and not isinstance(t_raw, bool) and MIN_TIMEOUT_S <= t_raw <= MAX_TIMEOUT_S
+        else None
+    )
+    i_raw = spec.get("stream_idle_timeout_s")
+    role_idle: float | None = None
+    if isinstance(i_raw, (int, float)) and not isinstance(i_raw, bool):
+        f_val = float(i_raw)
+        if math.isfinite(f_val) and 0.0 <= f_val <= float(MAX_TIMEOUT_S):
+            role_idle = f_val
+    return role_timeout, role_idle
+
+
+def _validate_explicit_timeout(raw: Any) -> int | None:
+    if raw is None:
+        return None
+    if isinstance(raw, bool) or not isinstance(raw, int) or not (MIN_TIMEOUT_S <= raw <= MAX_TIMEOUT_S):
+        raise ValueError(f"'timeout_s' must be an integer in [{MIN_TIMEOUT_S}, {MAX_TIMEOUT_S}], got {raw!r}.")
+    return raw
 
 
 def _resolve_role_fallbacks(role: str | None, primary_model: str, roles_path: str | None = None) -> list[str]:
@@ -1575,7 +1638,10 @@ def tool_ask_model(args: dict[str, Any]) -> str:
     if not new_msgs:
         raise ValueError("Provide either 'prompt' or a non-empty 'messages' array.")
     images = _load_images(args.get("images"))
-    timeout_s = int(args.get("timeout_s") or DEFAULT_TIMEOUT_S)
+    role_timeout, role_idle = _resolve_role_timeouts(used_role)
+    explicit_timeout = _validate_explicit_timeout(args.get("timeout_s"))
+    timeout_s = explicit_timeout if explicit_timeout is not None else (role_timeout or DEFAULT_TIMEOUT_S)
+    idle_timeout_s = role_idle if role_idle is not None else DEFAULT_STREAM_IDLE_TIMEOUT_S
     thread_id = _validate_thread_id(args.get("thread_id"))
     raw_prefix = args.get("cache_prefix")
     cache_prefix = str(raw_prefix) if raw_prefix is not None and str(raw_prefix).strip() else None
@@ -1611,17 +1677,19 @@ def tool_ask_model(args: dict[str, Any]) -> str:
                     cand_model, msgs, eff_system, args.get("max_tokens"), args.get("temperature"), timeout_s,
                     role_tag=used_role, reasoning_effort=effort, images=images,
                     cache_prefix=eff_prefix, enable_turn_cache=bool(thread_id),
-                    cache_ttl=cache_ttl, queue_ms=queue_ms,
+                    cache_ttl=cache_ttl, queue_ms=queue_ms, idle_timeout_s=idle_timeout_s,
                 )
             elif proto == "chat":
                 res = _call_chat(
                     cand_model, msgs, eff_system, effort, args.get("max_tokens"), args.get("temperature"), timeout_s,
                     role_tag=used_role, images=images, cache_prefix=eff_prefix, queue_ms=queue_ms,
+                    idle_timeout_s=idle_timeout_s,
                 )
             else:
                 res = _call_responses(
                     cand_model, prompt_arg, msgs, eff_system, effort, args.get("max_tokens"), args.get("temperature"), timeout_s,
                     role_tag=used_role, images=images, cache_prefix=eff_prefix, queue_ms=queue_ms,
+                    idle_timeout_s=idle_timeout_s,
                 )
 
         text, footer = res[0], res[1]
@@ -1684,6 +1752,14 @@ def tool_compare_models(args: dict[str, Any]) -> str:
     prompt = str(args.get("prompt") or "")
     if not prompt:
         raise ValueError("Missing required parameter: prompt")
+    raw_quorum = args.get("min_quorum")
+    if raw_quorum is None:
+        min_quorum = len(targets)
+    else:
+        if isinstance(raw_quorum, bool) or not isinstance(raw_quorum, int) or not (1 <= raw_quorum <= len(targets)):
+            raise ValueError(f"'min_quorum' must be an integer in [1, {len(targets)}], got {raw_quorum!r}.")
+        min_quorum = raw_quorum
+
     shared = {
         "prompt": prompt,
         "system": args.get("system"),
@@ -1694,21 +1770,40 @@ def tool_compare_models(args: dict[str, Any]) -> str:
         "images": args.get("images"),
         "reasoning_effort": args.get("reasoning_effort"),
         "max_tokens": args.get("max_tokens"),
-        "timeout_s": int(args.get("timeout_s") or DEFAULT_TIMEOUT_S),
+        "timeout_s": args.get("timeout_s"),
     }
 
-    def _run_one(extra: dict[str, Any]) -> str:
+    def _run_one(extra: dict[str, Any]) -> tuple[bool, str]:
         try:
-            return tool_ask_model({**shared, **extra})
+            return True, tool_ask_model({**shared, **extra})
         except Exception as exc:
-            return f"ERROR: {exc}"
+            return False, f"ERROR: {exc}"
 
-    results: dict[int, str] = {}
+    results: dict[int, tuple[bool, str]] = {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(targets))) as pool:
         fmap = {pool.submit(_run_one, extra): i for i, (_, extra) in enumerate(targets)}
         for fut in concurrent.futures.as_completed(fmap):
             results[fmap[fut]] = fut.result()
-    return "\n\n---\n\n".join(f"## {label}\n\n{results[i]}" for i, (label, _) in enumerate(targets))
+
+    total = len(targets)
+    succeeded = sum(1 for ok, _ in results.values() if ok)
+    failed_labels = [targets[i][0] for i in range(total) if not results[i][0]]
+    degraded = bool(failed_labels)
+    quorum_met = succeeded >= min_quorum
+    status = "COMPLETE" if not degraded else ("DEGRADED" if quorum_met else "INCONCLUSIVE")
+    quorum_parts = [
+        f"status={status}",
+        f"quorum_met={'true' if quorum_met else 'false'}",
+        f"succeeded={succeeded}/{total}",
+        f"min_quorum={min_quorum}",
+        f"degraded={'true' if degraded else 'false'}",
+    ]
+    if failed_labels:
+        safe_failed = [re.sub(r"[\s,\[\]]+", "_", lbl) for lbl in failed_labels]
+        quorum_parts.append(f"failed={','.join(safe_failed)}")
+    header = f"[quorum: {' '.join(quorum_parts)}]"
+    body = "\n\n---\n\n".join(f"## {label}\n\n{results[i][1]}" for i, (label, _) in enumerate(targets))
+    return f"{header}\n\n{body}"
 
 
 def tool_run_codex_task(args: dict[str, Any]) -> str:

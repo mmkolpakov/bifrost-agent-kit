@@ -1611,5 +1611,140 @@ class TestInstallClients(unittest.TestCase):
             self.assertEqual(res_miss["status"], "MISSING_BIN")
 
 
+class TestMegaSessionTimeoutsAndQuorum(unittest.TestCase):
+    def test_streaming_socket_timeout_is_data_driven_not_capped_at_120s(self) -> None:
+        import time
+
+        seen_timeouts: list[float] = []
+
+        class _FakeSock:
+            def settimeout(self, val: float) -> None:
+                seen_timeouts.append(val)
+
+        class _FakeResp:
+            headers = {"Content-Type": "text/event-stream"}
+
+            def __init__(self, lines: list[bytes]) -> None:
+                self._lines = list(lines)
+                self.fp = type("FP", (), {"raw": type("RAW", (), {"_sock": _FakeSock()})()})()
+
+            def readline(self) -> bytes:
+                return self._lines.pop(0) if self._lines else b""
+
+        lines = [
+            b'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n',
+            b"\n",
+        ]
+        # Default idle_timeout_s=0 -> socket timeout tracks full remaining (~295-300s), NOT 120s!
+        deadline = time.monotonic() + 300.0
+        out = mcp_server._read_streaming_response(
+            _FakeResp(lines), "http://127.0.0.1:8088/openai/v1/chat/completions", deadline, idle_timeout_s=0.0
+        )
+        self.assertEqual(out["choices"][0]["message"]["content"], "ok")
+        self.assertTrue(any(t > 250.0 for t in seen_timeouts), f"expected >250s timeout, got {seen_timeouts}")
+
+        # Explicit idle_timeout_s=45.0 -> respected cleanly as data
+        seen_timeouts.clear()
+        out2 = mcp_server._read_streaming_response(
+            _FakeResp(lines), "http://127.0.0.1:8088/openai/v1/chat/completions", time.monotonic() + 300.0, idle_timeout_s=45.0
+        )
+        self.assertEqual(out2["choices"][0]["message"]["content"], "ok")
+        self.assertTrue(all(t <= 45.01 for t in seen_timeouts), f"expected <=45s cap, got {seen_timeouts}")
+
+    def test_role_timeouts_validation_and_runtime_consumption(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            rp = Path(tmp) / "roles.json"
+            rp.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "roles": {
+                            "architect": {
+                                "model": "gw/primary-arch",
+                                "family": "fam-a",
+                                "reasoning_effort": "medium",
+                                "timeout_s": 420,
+                                "stream_idle_timeout_s": 0,
+                                "fallback_models": ["gw-fb/backup-arch"],
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            loaded = sync_roles.load_roles(rp)
+            self.assertEqual(loaded["architect"]["timeout_s"], 420)
+            self.assertEqual(loaded["architect"]["stream_idle_timeout_s"], 0.0)
+
+            # Invalid bool / out-of-range rejected by Zero Dead JSON validator
+            bad_rp = Path(tmp) / "bad_roles.json"
+            bad_rp.write_text(
+                json.dumps({"schema_version": 1, "roles": {"architect": {"model": "gw/a", "timeout_s": True}}}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(SystemExit):
+                sync_roles.load_roles(bad_rp)
+
+            # Runtime consumes role timeout_s + falls back on pre-first-byte TimeoutError
+            seen: list[tuple[str, int, float]] = []
+
+            def timeout_then_ok(_method, _url, body=None, timeout_s=0, idle_timeout_s=0.0, **_kw):
+                seen.append((body["model"], timeout_s, idle_timeout_s))
+                if body["model"] == "gw/primary-arch":
+                    raise TimeoutError("Timed out while waiting for streamed response")
+                return {"status": "completed", "output_text": "fallback ok", "usage": {"input_tokens": 10, "output_tokens": 4}}
+
+            with (
+                mock.patch.object(mcp_server, "BIFROST_ROLES_PATH", str(rp)),
+                mock.patch.object(mcp_server, "_http_json", side_effect=timeout_then_ok),
+                mock.patch.dict(mcp_server._BREAKER_STATE, {}, clear=True),
+            ):
+                out = mcp_server.tool_ask_model({"role": "architect", "prompt": "check"})
+            self.assertEqual(seen, [("gw/primary-arch", 420, 0.0), ("gw-fb/backup-arch", 420, 0.0)])
+            self.assertIn("fallback ok", out)
+            self.assertIn("[fallback: gw/primary-arch -> gw-fb/backup-arch]", out)
+
+    def test_compare_models_fail_closed_quorum_signaling(self) -> None:
+        # 1) All succeed -> COMPLETE, quorum_met=true
+        with mock.patch.object(mcp_server, "tool_ask_model", side_effect=["ok A", "ok B"]):
+            out_ok = mcp_server.tool_compare_models({"roles": ["architect", "critic"], "prompt": "review"})
+        self.assertTrue(out_ok.startswith("[quorum: status=COMPLETE quorum_met=true succeeded=2/2 min_quorum=2 degraded=false]"))
+
+        # 2) One fails with default min_quorum=2 -> INCONCLUSIVE, quorum_met=false
+        def one_fails(args):
+            if args.get("role") == "critic":
+                raise TimeoutError("upstream hung")
+            return "ok A"
+
+        with mock.patch.object(mcp_server, "tool_ask_model", side_effect=one_fails):
+            out_fail = mcp_server.tool_compare_models({"roles": ["architect", "critic"], "prompt": "review"})
+        self.assertTrue(
+            out_fail.startswith(
+                "[quorum: status=INCONCLUSIVE quorum_met=false succeeded=1/2 min_quorum=2 degraded=true failed=role:critic]"
+            )
+        )
+
+        # 3) 2/3 succeed with explicit min_quorum=2 -> DEGRADED, quorum_met=true
+        with mock.patch.object(mcp_server, "tool_ask_model", side_effect=one_fails):
+            out_deg = mcp_server.tool_compare_models(
+                {"roles": ["architect", "critic", "editor"], "prompt": "review", "min_quorum": 2}
+            )
+        self.assertTrue(
+            out_deg.startswith(
+                "[quorum: status=DEGRADED quorum_met=true succeeded=2/3 min_quorum=2 degraded=true failed=role:critic]"
+            )
+        )
+
+        # 4) Invalid min_quorum and explicit timeout_s rejected
+        with self.assertRaises(ValueError):
+            mcp_server.tool_compare_models({"roles": ["architect", "critic"], "prompt": "review", "min_quorum": 3})
+        with self.assertRaises(ValueError):
+            mcp_server.tool_compare_models({"roles": ["architect", "critic"], "prompt": "review", "min_quorum": True})
+        with self.assertRaises(ValueError):
+            mcp_server.tool_ask_model({"model": "gw/a", "prompt": "hi", "timeout_s": True})
+        with self.assertRaises(ValueError):
+            mcp_server.tool_ask_model({"model": "gw/a", "prompt": "hi", "timeout_s": -5})
+
+
 if __name__ == "__main__":
     unittest.main()

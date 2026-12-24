@@ -2,6 +2,12 @@
 
 All notable changes to `bifrost-agent-kit` are documented in this file.
 
+## [1.9.1] - 2026-12-24
+
+- **Data-driven SSE stream idle timeout (`bifrost-mcp-server.py`):** removed the hardcoded `120.0s` per-line socket cap in `_read_streaming_response` (which previously severed silent-thinking reasoning streams before `timeout_s` expired without triggering fallback). Idle timeout is now driven by `BIFROST_STREAM_IDLE_TIMEOUT_S` (default `0`, i.e., full remaining `timeout_s`) or per-role `stream_idle_timeout_s` / `timeout_s` in `roles.json` (validated under Zero Dead JSON in `sync-roles.py`).
+- **Fail-closed quorum signaling in `compare_models`:** added optional `min_quorum` (defaulting to all requested targets) and a structured header `[quorum: status=COMPLETE|DEGRADED|INCONCLUSIVE quorum_met=true|false succeeded=K/N min_quorum=M degraded=true|false]` so partial council failures never read as silent passes.
+- **Mega-session & fail-closed guardrail update:** updated `presets/skills/AGENTS-skills-guardrail.md` for `quorum_met=false` blocking, oracle-bound `askit audit`, `askit pin` invariants, and `askit brief` subagent inheritance.
+
 ## [1.9.0] - 2026-12-24
 
 - **Vendor-neutral domain MCP presets (`presets/mcp/`):** added zero-secret presets (`code-intel`, `browser-devtools` with a 12-tool `enabled_tools` allowlist trimmed from 38 raw tools, `research-lit`, `lean-math`, `postgres-ro`) for maintaining cross-client MCP capability parity across Codex CLI, Claude Code, Qwen Code, and Antigravity without hitting Codex's 100-tool deferred threshold.

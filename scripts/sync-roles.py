@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import sys
@@ -37,10 +38,14 @@ _ALLOWED_ROLE_KEYS = {
     "purpose",
     "fallback_models",
     "disabled_mcp_servers",
+    "timeout_s",
+    "stream_idle_timeout_s",
     "extensions",
 }
 MAX_FALLBACK_MODELS = 4
 MAX_DISABLED_MCP_SERVERS = 32
+MIN_TIMEOUT_S = 10
+MAX_TIMEOUT_S = 3600
 
 
 def load_roles(path: Path) -> dict[str, dict[str, Any]]:
@@ -119,6 +124,27 @@ def load_roles(path: Path) -> dict[str, dict[str, Any]]:
                 if srv not in seen_mcp:
                     seen_mcp.add(srv)
                     disabled_mcps.append(srv)
+        raw_timeout = spec.get("timeout_s")
+        timeout_s: int | None = None
+        if raw_timeout is not None:
+            if isinstance(raw_timeout, bool) or not isinstance(raw_timeout, int) or not (MIN_TIMEOUT_S <= raw_timeout <= MAX_TIMEOUT_S):
+                raise SystemExit(
+                    f"Role {name!r} field 'timeout_s' must be an integer in [{MIN_TIMEOUT_S}, {MAX_TIMEOUT_S}], got {raw_timeout!r}."
+                )
+            timeout_s = raw_timeout
+        raw_idle = spec.get("stream_idle_timeout_s")
+        stream_idle_timeout_s: float | None = None
+        if raw_idle is not None:
+            if (
+                isinstance(raw_idle, bool)
+                or not isinstance(raw_idle, (int, float))
+                or not math.isfinite(float(raw_idle))
+                or not (0 <= float(raw_idle) <= MAX_TIMEOUT_S)
+            ):
+                raise SystemExit(
+                    f"Role {name!r} field 'stream_idle_timeout_s' must be a finite number in [0, {MAX_TIMEOUT_S}], got {raw_idle!r}."
+                )
+            stream_idle_timeout_s = float(raw_idle)
         raw_ext = spec.get("extensions")
         if raw_ext is not None and not isinstance(raw_ext, dict):
             raise SystemExit(f"Role {name!r} field 'extensions' must be a JSON object.")
@@ -130,6 +156,8 @@ def load_roles(path: Path) -> dict[str, dict[str, Any]]:
             "purpose": str(spec.get("purpose") or "").strip(),
             "fallback_models": fallbacks,
             "disabled_mcp_servers": disabled_mcps,
+            "timeout_s": timeout_s,
+            "stream_idle_timeout_s": stream_idle_timeout_s,
             "extensions": raw_ext,
         }
     return cleaned
