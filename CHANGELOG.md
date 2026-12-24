@@ -2,6 +2,10 @@
 
 All notable changes to `bifrost-agent-kit` are documented in this file.
 
+## [1.8.1] - 2026-12-24
+
+- **Tiered Verification & Stale-Audit Gate:** added a concise rule to `presets/skills/AGENTS-skills-guardrail.md` separating Tier 1 (deterministic + cross-artifact ref checks), Tier 2 (diff-scoped 2–3 family checks), and Tier 3 (frozen-RC blind matrix) and forbidding citing `STALE` audit receipts (`askit audit check --strict`) as current `PASS` after coupled files change.
+
 ## [1.8.0] - 2026-12-24
 
 - **Phase-level latency attribution:** `bifrost-mcp-server.py` now measures and reports semaphore wait (`q=`), time-to-first-byte (`ttfb=`), and streaming time (`stream=`) in response footers so slow calls show whether time went to local queueing, upstream thinking/cold-prefill, or streaming.
