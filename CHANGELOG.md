@@ -2,6 +2,10 @@
 
 All notable changes to `bifrost-agent-kit` are documented in this file.
 
+## [1.13.1] - 2026-12-25
+
+- **Avoid wasted `+25%` 5m Anthropic cache-write surcharge on stateless one-shots (`bifrost-mcp-server.py`):** `auto_cache_sys` now enables automatic `cache_control` on large `system` blocks only inside stateful `thread_id` sessions (`enable_turn_cache=True`, or opt-in `BIFROST_STATELESS_AUTO_CACHE=1`), preventing unread 5-minute cache writes on one-shot calls while preserving explicit `cache_prefix`/`cache_prefix_files` caching.
+
 ## [1.13.0] - 2026-12-25
 
 - **Replaceable gateway adapter (`GATEWAY_ADAPTER` / `~/.config/agent/gateway.json`):** decoupled `bifrost-mcp-server.py` from Bifrost-only routes and SQLite databases (`adapter=bifrost` default, or `openai-compatible` / `anthropic-compatible` with `GATEWAY_BASE_URL` + `GATEWAY_API_KEY`). Swapping Bifrost for LiteLLM, OpenRouter, or vLLM now requires editing one gateway JSON file while preserving `roles.json`, `compare_models`, `cache_prefix_files`, and `receipt/v1` emission to `$AGENT_RECEIPTS_DIR`.

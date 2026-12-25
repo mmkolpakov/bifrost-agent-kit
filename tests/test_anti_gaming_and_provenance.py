@@ -221,7 +221,11 @@ class TestAntiGamingAndProvenance(unittest.TestCase):
             mcp._call_chat("quanteex-chat/qwen4-max", [{"role": "user", "content": "hi"}], "DYN_SYS", None, None, None, 30, cache_prefix="STATIC_PREFIX")
             mcp._call_responses("codex-sale/gpt-6.3-astra", "hi", [{"role": "user", "content": "hi"}], "DYN_SYS", None, None, None, 30, cache_prefix="STATIC_PREFIX")
             big_sys = "S" * 4200
-            mcp._call_anthropic("quanteex-anthropic/claude-opus-5-6", [{"role": "user", "content": "hi"}], big_sys, 1024, None, 30)
+            # Stateless one-shot avoids paying +25% 5m cache-write surcharge by default
+            mcp._call_anthropic("quanteex-anthropic/claude-opus-5-6", [{"role": "user", "content": "hi"}], big_sys, 1024, None, 30, enable_turn_cache=False)
+            self.assertIsInstance(seen_bodies["anthropic"]["system"], str)
+            # Stateful thread_id (`enable_turn_cache=True`) enables ephemeral cache_control on system
+            mcp._call_anthropic("quanteex-anthropic/claude-opus-5-6", [{"role": "user", "content": "hi"}], big_sys, 1024, None, 30, enable_turn_cache=True)
 
         chat_sys = seen_bodies["chat"]["messages"][0]["content"]
         self.assertTrue(chat_sys.startswith("STATIC_PREFIX\n\nDYN_SYS"), f"Expected static-first in chat, got: {chat_sys!r}")

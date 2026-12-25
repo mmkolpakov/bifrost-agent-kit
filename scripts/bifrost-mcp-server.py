@@ -155,7 +155,7 @@ CHAT_PROVIDERS = {
 }
 
 SERVER_NAME = "bifrost-models"
-SERVER_VERSION = "1.13.0"
+SERVER_VERSION = "1.13.1"
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
 _TRANSPORT_MODE = "inproc"  # Flipped to "mcp-stdio" ONLY inside main()
 _SCRIPT_PATH = os.path.abspath(__file__)
@@ -1671,7 +1671,12 @@ def _call_anthropic(
         "messages": anth_msgs,
     }
     sys_joined = "\n\n".join(sys_parts) if sys_parts else ""
-    auto_cache_sys = bool(not cache_prefix and len(sys_joined) >= ANTHROPIC_AUTO_CACHE_SYSTEM_CHARS)
+    stateless_auto = os.environ.get("BIFROST_STATELESS_AUTO_CACHE", "").strip().lower() in ("1", "true", "yes")
+    auto_cache_sys = bool(
+        (enable_turn_cache or stateless_auto)
+        and not cache_prefix
+        and len(sys_joined) >= ANTHROPIC_AUTO_CACHE_SYSTEM_CHARS
+    )
     if cache_prefix or ((enable_turn_cache or auto_cache_sys) and sys_parts):
         sys_blocks: list[dict[str, Any]] = []
         if cache_prefix:
