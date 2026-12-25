@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "description": "User-owned workstation profile (~/.config/agent/workstation.json) binding gateway, roles, receipts, and rule fragments across local clients with zero cross-repo hardcoding.",
+  "gateway_config": "~/.config/agent/gateway.json",
+  "roles_path": "~/.config/agent/roles.json",
+  "receipts_dir": "~/.local/state/agent/receipts",
+  "policy_ssot": "~/.config/bifrost/ai-providers-policy.md",
+  "guardrail_fragments": [
+    "~/.config/bifrost/skills-guardrail.md",
+    "~/.local/share/agent-evidence-kit/fragments/AGENTS.fragment.md"
+  ]
+}

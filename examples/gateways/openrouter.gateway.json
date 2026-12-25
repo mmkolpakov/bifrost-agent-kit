@@ -1,0 +1,7 @@
+{
+  "schema_version": 1,
+  "adapter": "openai-compatible",
+  "base_url": "https://openrouter.ai/api/v1",
+  "api_key_env": "OPENROUTER_API_KEY",
+  "description": "Drop-in OpenRouter adapter (OpenAI-compatible /chat/completions + /models, zero Bifrost SQLite required)."
+}

@@ -2,6 +2,12 @@
 
 All notable changes to `bifrost-agent-kit` are documented in this file.
 
+## [1.13.0] - 2026-12-25
+
+- **Replaceable gateway adapter (`GATEWAY_ADAPTER` / `~/.config/agent/gateway.json`):** decoupled `bifrost-mcp-server.py` from Bifrost-only routes and SQLite databases (`adapter=bifrost` default, or `openai-compatible` / `anthropic-compatible` with `GATEWAY_BASE_URL` + `GATEWAY_API_KEY`). Swapping Bifrost for LiteLLM, OpenRouter, or vLLM now requires editing one gateway JSON file while preserving `roles.json`, `compare_models`, `cache_prefix_files`, and `receipt/v1` emission to `$AGENT_RECEIPTS_DIR`.
+- **Zero sibling-repo coupling + 1-command workstation profile sync:** removed all `askit` commands from `presets/skills/AGENTS-skills-guardrail.md` (verified by CI test) and upgraded `sync-ai-policy.py` to compose arbitrary `guardrail_fragments` from `~/.config/agent/workstation.json` across all local clients in one command.
+- **Gateway swap templates & portable skill:** added `examples/gateways/{bifrost,litellm,openrouter}.gateway.json`, `examples/gateways/workstation.example.json`, and `skills/model-council/SKILL.md` (`agentskills.io`).
+
 ## [1.12.0] - 2026-12-25
 
 - **Self-describing `receipt/v1` + epistemic `independence` metrics (`bifrost-mcp-server.py`):**

@@ -1,0 +1,7 @@
+{
+  "schema_version": 1,
+  "adapter": "bifrost",
+  "base_url": "http://127.0.0.1:8088",
+  "api_key_env": "",
+  "description": "Default local Bifrost gateway adapter (supports /openai/v1, /anthropic/v1, and SQLite budget/SLO telemetry)."
+}

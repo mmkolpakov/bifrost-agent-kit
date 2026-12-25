@@ -83,19 +83,29 @@ Run `bifrost-install-clients --check` to inspect detected clients (`OK`/`MISSING
 |---|---|
 | `bifrost/` | Gateway config template and `NO_PROXY` launcher script |
 | `presets/` | Vendor-neutral protocol templates, domain MCP presets (`presets/mcp/`), and shared skills lockfile example |
-| `examples/` | Generic and named provider templates, starter policy, `roles.json`, Promptfoo evals, and MCP recipes |
+| `examples/` | Generic and named provider templates, replaceable gateway configs (`examples/gateways/`), workstation policy profile, starter policy, `roles.json`, Promptfoo evals, and MCP recipes |
+| `skills/` | Portable `agentskills.io` skill (`skills/model-council/SKILL.md`) for multi-family council & prompt-cache discipline |
 | `clients/` | Per-client configuration snippets and wrappers (`codex`, `claude-code`, `qwen-code`, `antigravity`) |
-| `scripts/` | Stdlib Python tools (`bifrost-mcp-server`, `install-clients`, `probe-models`, `sync-codex-catalog`, `sync-roles`, `roles-bench`, `ai-skills-sync`, `sync-ai-policy`, `doctor`) |
+| `scripts/` | Stdlib Python tools (`bifrost-mcp-server`, `bifrost-mcp-http`, `install-clients`, `probe-models`, `sync-codex-catalog`, `sync-roles`, `roles-bench`, `ai-skills-sync`, `sync-ai-policy`, `doctor`) |
 | `systemd/` | User service and catalog sync timer templates |
 | `tests/` | Synthetic unittest suite (`python3 -W error -m unittest`) |
 
-## Documentation and companion repo
+## Replaceable gateway & workstation policy composition
+
+`bifrost-mcp-server` defaults to local Bifrost (`http://127.0.0.1:8088`), but the proxy layer is data-driven and swappable without code changes via `~/.config/agent/gateway.json` (`AGENT_GATEWAY_CONFIG` or `GATEWAY_ADAPTER` / `GATEWAY_BASE_URL` / `GATEWAY_API_KEY`):
+
+- `examples/gateways/bifrost.gateway.json` — default local Bifrost gateway
+- `examples/gateways/litellm.gateway.json` — `openai-compatible` adapter for LiteLLM Proxy (or local vLLM)
+- `examples/gateways/openrouter.gateway.json` — `openai-compatible` adapter for OpenRouter
+- `examples/gateways/workstation.example.json` — `~/.config/agent/workstation.json` profile consumed by `sync-ai-policy` to compose your `policy_ssot` plus any external `guardrail_fragments` (such as `agent-evidence-kit`'s `AGENTS.fragment.md`) across all detected clients in one command
+
+## Documentation and companion repos
 
 - [docs/roles-and-skills.md](docs/roles-and-skills.md) — optional abstract roles (`roles.json`), multi-user skills sync, Promptfoo evals, and headless role resolution
 - [docs/troubleshooting.md](docs/troubleshooting.md) — common proxy, prompt-cache, timeout, and thinking-budget fixes
 - [examples/providers/README.md](examples/providers/README.md) — provider templates and third-party gateway disclaimer
 - [SECURITY.md](SECURITY.md), [CHANGELOG.md](CHANGELOG.md), and [CONTRIBUTING.md](CONTRIBUTING.md)
-- Companion project: [agent-session-kit](https://github.com/mmkolpakov/agent-session-kit) handles session backup, cross-machine restore, and cross-agent handoff. Both repos are independent.
+- Companion projects: [agent-evidence-kit](https://github.com/mmkolpakov/agent-evidence-kit) (offline evidence & `receipt/v1` verifier) and [agent-session-kit](https://github.com/mmkolpakov/agent-session-kit) (session backup, restore, handoff, and L3 conversion). All three repos are independent and compose via plain files and JSON schemas.
 
 ## Tests
 

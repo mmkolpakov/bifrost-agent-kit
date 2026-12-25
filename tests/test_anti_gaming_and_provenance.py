@@ -327,6 +327,198 @@ class TestAntiGamingAndProvenance(unittest.TestCase):
         self.assertIn("claude mcp add", snip)
         self.assertIn("codex mcp add", snip)
 
+    def test_replaceable_gateway_adapter_workstation_compose_and_zero_askit(self) -> None:
+        import re
+        mcp = _load_script("bifrost_mcp_swap", "scripts/bifrost-mcp-server.py")
+        sp = _load_script("bifrost_sp_ws", "scripts/sync-ai-policy.py")
+
+        # 1) Zero hardcoded 'askit' / 'agent-session-kit' coupling in scripts/ and presets/
+        forbidden = re.compile(r"\b(askit|agent-session-kit|agent_session_kit)\b", re.IGNORECASE)
+        for base_dir in (REPO_ROOT / "scripts", REPO_ROOT / "presets"):
+            for p in sorted(base_dir.rglob("*")):
+                if p.is_file() and p.suffix in (".py", ".md", ".json"):
+                    hits = forbidden.findall(p.read_text(encoding="utf-8"))
+                    self.assertEqual(hits, [], f"Sibling coupling {hits!r} found in {p.relative_to(REPO_ROOT)}")
+
+        # 2) Real gateway swap: openai-compatible (LiteLLM / OpenRouter / vLLM) — zero Bifrost SQLite!
+        seen_calls: list[tuple[str, dict]] = []
+        def fake_http(method, url, body=None, headers=None, **kwargs):
+            seen_calls.append((url, dict(headers or {})))
+            if url.endswith("/models"):
+                return {"data": [{"id": "gpt-6.3-astra"}, {"id": "qwen4-max"}]}
+            return {"choices": [{"message": {"content": "swapped-ok"}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 10, "completion_tokens": 5}}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            gw_cfg = td / "gateway.json"
+            gw_cfg.write_text(json.dumps({"adapter": "openai-compatible", "base_url": "http://litellm.local:4000", "api_key_env": "TEST_GW_KEY"}), encoding="utf-8")
+            rdir = td / "receipts"
+            rdir.mkdir()
+            with mock.patch.dict(os.environ, {"AGENT_GATEWAY_CONFIG": str(gw_cfg), "TEST_GW_KEY": "tok-swap-123", "AGENT_RECEIPTS_DIR": str(rdir)}, clear=False), \
+                 mock.patch.object(mcp, "_http_json", side_effect=fake_http):
+                os.environ.pop("GATEWAY_ADAPTER", None)
+                os.environ.pop("GATEWAY_BASE_URL", None)
+                os.environ.pop("GATEWAY_API_KEY", None)
+                st = mcp.tool_bifrost_status({"days": 7})
+                self.assertIn("Gateway (openai-compatible): OK (http://litellm.local:4000/v1/models", st)
+                self.assertIn("Bifrost SQLite budget/logs skipped", st)
+                res = mcp._call_chat("qwen4-max", [{"role": "user", "content": "hi"}], None, None, None, None, 30)
+                self.assertEqual(res[0], "swapped-ok")
+            self.assertEqual(seen_calls[0][0], "http://litellm.local:4000/v1/models")
+            self.assertEqual(seen_calls[0][1].get("Authorization"), "Bearer tok-swap-123")
+            self.assertEqual(seen_calls[1][0], "http://litellm.local:4000/v1/chat/completions")
+            self.assertEqual(seen_calls[1][1].get("Authorization"), "Bearer tok-swap-123")
+
+            # 3) Workstation profile composes arbitrary guardrail fragments across clients in 1 command
+            pol = td / "policy.md"
+            frag1 = td / "frag1.md"
+            frag2 = td / "frag2.md"
+            pol.write_text("# Policy\nGateway rules.\n", encoding="utf-8")
+            frag1.write_text("## Core Guardrail\nRule A.\n", encoding="utf-8")
+            frag2.write_text("## Evidence Fragment\nRule B.\n", encoding="utf-8")
+            ws_cfg = td / "workstation.json"
+            ws_cfg.write_text(json.dumps({"policy_ssot": str(pol), "guardrail_fragments": [str(frag1), str(frag2)]}), encoding="utf-8")
+            agy_p, agy_g, codex_m, claude_m = td / "agy_p.md", td / "agy_g.md", td / "codex.md", td / "claude.md"
+            rc, _, _ = sp.sync_policies(
+                workstation_path=str(ws_cfg),
+                agy_rule_path=str(agy_p), agy_guardrail_path=str(agy_g),
+                codex_agents_path=str(codex_m), claude_md_path=str(claude_m),
+                extra_md_targets=[], check=False,
+            )
+            self.assertEqual(rc, 0)
+            self.assertIn("Rule A.", agy_g.read_text(encoding="utf-8"))
+            self.assertIn("Rule B.", agy_g.read_text(encoding="utf-8"))
+            rc_chk, _, drifted = sp.sync_policies(
+                workstation_path=str(ws_cfg),
+                agy_rule_path=str(agy_p), agy_guardrail_path=str(agy_g),
+                codex_agents_path=str(codex_m), claude_md_path=str(claude_m),
+                extra_md_targets=[], check=True,
+            )
+            self.assertEqual(rc_chk, 0, drifted)
+
+            # 4) Disprover regressions:
+            # 4a) Missing guardrail fragment & invalid explicit workstation fail closed
+            bad_ws = td / "bad_ws.json"
+            bad_ws.write_text(json.dumps({"policy_ssot": str(pol), "guardrail_fragments": [str(td / "missing.md")]}), encoding="utf-8")
+            rc_missing, _, errs = sp.sync_policies(
+                workstation_path=str(bad_ws), strict_workstation=True,
+                agy_rule_path=str(agy_p), agy_guardrail_path=str(agy_g),
+                codex_agents_path=str(codex_m), claude_md_path=str(claude_m),
+                extra_md_targets=[], check=False,
+            )
+            self.assertEqual(rc_missing, 1)
+            self.assertTrue(any("missing" in e.lower() for e in errs))
+            rc_no_ws, _, errs2 = sp.sync_policies(
+                workstation_path=str(td / "does_not_exist.json"), strict_workstation=True,
+                agy_rule_path=str(agy_p), agy_guardrail_path=str(agy_g),
+                codex_agents_path=str(codex_m), claude_md_path=str(claude_m),
+                extra_md_targets=[], check=False,
+            )
+            self.assertEqual(rc_no_ws, 2)
+            self.assertTrue(errs2)
+            # Empty --workstation "" fails closed, non-list guardrail_fragments fails closed, and [] does not fall back to legacy guardrail
+            rc_empty_ws, _, _ = sp.sync_policies(
+                workstation_path="", strict_workstation=True,
+                agy_rule_path=str(agy_p), agy_guardrail_path=str(agy_g),
+                codex_agents_path=str(codex_m), claude_md_path=str(claude_m),
+                extra_md_targets=[], check=False,
+            )
+            self.assertEqual(rc_empty_ws, 2)
+            bad_type_ws = td / "bad_type_ws.json"
+            bad_type_ws.write_text(json.dumps({"policy_ssot": str(pol), "guardrail_fragments": "frag1.md"}), encoding="utf-8")
+            rc_bad_type, _, _ = sp.sync_policies(
+                workstation_path=str(bad_type_ws), strict_workstation=True,
+                agy_rule_path=str(agy_p), agy_guardrail_path=str(agy_g),
+                codex_agents_path=str(codex_m), claude_md_path=str(claude_m),
+                extra_md_targets=[], check=False,
+            )
+            self.assertEqual(rc_bad_type, 2)
+            empty_frags_ws = td / "empty_frags_ws.json"
+            empty_frags_ws.write_text(json.dumps({"policy_ssot": str(pol), "guardrail_fragments": []}), encoding="utf-8")
+            agy_g_empty = td / "agy_g_empty.md"
+            rc_ef, _, _ = sp.sync_policies(
+                workstation_path=str(empty_frags_ws), strict_workstation=True,
+                guardrail_ssot=str(frag1),
+                agy_rule_path=str(agy_p), agy_guardrail_path=str(agy_g_empty),
+                codex_agents_path=str(td / "codex_ef.md"), claude_md_path=str(td / "claude_ef.md"),
+                extra_md_targets=[], check=False,
+            )
+            self.assertEqual(rc_ef, 0)
+            self.assertFalse(agy_g_empty.exists())
+
+            # 4b) Fresh XDG_STATE_HOME creates neutral model-council.jsonl and does NOT write ~/.cache/bifrost on openai-compatible
+            fresh_home = td / "fresh_home"
+            fresh_home.mkdir()
+            xdg_state = td / "xdg_state"
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "HOME": str(fresh_home),
+                    "XDG_STATE_HOME": str(xdg_state),
+                    "GATEWAY_ADAPTER": "openai-compatible",
+                    "GATEWAY_BASE_URL": "https://openrouter.ai/api/v1",
+                    "GATEWAY_API_KEY": "or-key-999",
+                },
+                clear=False,
+            ):
+                for k in ("AGENT_RECEIPTS_DIR", "AGENT_STATE_HOME", "BIFROST_QUORUM_RECEIPTS_PATH", "AGENT_GATEWAY_CONFIG"):
+                    os.environ.pop(k, None)
+                # OpenRouter / openai-compatible MUST route anthropic/* to chat (not /messages 404!)
+                self.assertEqual(mcp._provider_protocol("anthropic/claude-opus-5-6"), "chat")
+                rid_or = mcp._record_quorum_receipt(
+                    targets=["anthropic/claude-opus-5-6"], succeeded=1, total=1, min_quorum=1,
+                    quorum_met=True, status="COMPLETE", prompt_text="test",
+                )
+                self.assertTrue(rid_or.startswith("q_"))
+                self.assertTrue((xdg_state / "agent" / "receipts" / "model-council.jsonl").is_file())
+                self.assertFalse((fresh_home / ".cache" / "bifrost" / "quorum-receipts.jsonl").exists())
+
+            # 4c) anthropic-compatible uses x-api-key + anthropic-version on /v1/models and routes to anthropic
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "GATEWAY_ADAPTER": "anthropic-compatible",
+                    "GATEWAY_BASE_URL": "https://api.anthropic.com",
+                    "GATEWAY_API_KEY": "ant-key-123",
+                },
+                clear=False,
+            ):
+                m_url, m_hdrs, m_ad = mcp._gateway_endpoint("models")
+                self.assertEqual(m_ad, "anthropic-compatible")
+                self.assertEqual(m_url, "https://api.anthropic.com/v1/models")
+                self.assertEqual(m_hdrs.get("x-api-key"), "ant-key-123")
+                self.assertEqual(m_hdrs.get("anthropic-version"), "2023-06-01")
+                self.assertNotIn("Authorization", m_hdrs)
+                self.assertEqual(mcp._provider_protocol("claude-sonnet-5-6"), "anthropic")
+
+            # 4d) workstation.json binds gateway_config, roles_path, and receipts_dir dynamically
+            acfg = td / "agent_cfg"
+            acfg.mkdir()
+            custom_roles = td / "custom_roles.json"
+            custom_roles.write_text(json.dumps({"schema_version": 1, "roles": {"critic": {"model": "openrouter/gpt-6.3"}}}), encoding="utf-8")
+            ws_rdir = td / "ws_receipts"
+            (acfg / "workstation.json").write_text(
+                json.dumps({
+                    "schema_version": 1,
+                    "gateway_config": str(gw_cfg),
+                    "roles_path": str(custom_roles),
+                    "receipts_dir": str(ws_rdir),
+                }),
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {"AGENT_CONFIG_HOME": str(acfg), "TEST_GW_KEY": "tok-ws"}, clear=False):
+                for k in ("AGENT_GATEWAY_CONFIG", "AGENT_ROLES_PATH", "BIFROST_ROLES_PATH", "AGENT_RECEIPTS_DIR", "GATEWAY_ADAPTER", "GATEWAY_BASE_URL", "GATEWAY_API_KEY"):
+                    os.environ.pop(k, None)
+                ad, bu, ak = mcp._resolve_gateway()
+                self.assertEqual((ad, bu, ak), ("openai-compatible", "http://litellm.local:4000", "tok-ws"))
+                self.assertEqual(mcp._resolve_roles_path(), str(custom_roles))
+                self.assertIn("critic", mcp._load_roles())
+                mcp._record_quorum_receipt(
+                    targets=["critic"], succeeded=1, total=1, min_quorum=1,
+                    quorum_met=True, status="COMPLETE", prompt_text="ws-bind",
+                )
+                self.assertTrue((ws_rdir / "model-council.jsonl").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import sys
@@ -12,6 +13,13 @@ import tempfile
 BIFROST_DIR = os.path.join(
     os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"),
     "bifrost",
+)
+AGENT_CONFIG_DIR = os.path.expanduser(
+    os.environ.get("AGENT_CONFIG_HOME")
+    or os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "agent")
+)
+WORKSTATION_CONFIG_PATH = os.path.expanduser(
+    os.environ.get("AGENT_WORKSTATION_CONFIG") or os.path.join(AGENT_CONFIG_DIR, "workstation.json")
 )
 SSOT_PATH = os.path.expanduser(os.environ.get("BIFROST_POLICY_SSOT", os.path.join(BIFROST_DIR, "ai-providers-policy.md")))
 GUARDRAIL_SSOT_PATH = os.path.expanduser(
@@ -75,10 +83,34 @@ def _optional_client_md_targets(home: str | None = None) -> list[str]:
     return out
 
 
+def _load_workstation_profile(path: str | None = None, *, strict: bool = False) -> tuple[dict, str | None]:
+    if path is None:
+        p = WORKSTATION_CONFIG_PATH
+    else:
+        raw_p = str(path).strip()
+        if not raw_p:
+            return {}, "Workstation profile path cannot be empty"
+        p = os.path.expanduser(raw_p)
+    if not p or not os.path.isfile(p):
+        if strict:
+            return {}, f"Workstation profile missing: {p}"
+        return {}, None
+    try:
+        data = json.loads(_read_text(p))
+        if not isinstance(data, dict):
+            return {}, f"Workstation profile must be a JSON object: {p}"
+        return data, None
+    except Exception as exc:
+        return {}, f"Invalid workstation profile JSON ({p}): {exc}"
+
+
 def sync_policies(
     *,
-    policy_ssot: str = SSOT_PATH,
+    policy_ssot: str | None = None,
     guardrail_ssot: str = GUARDRAIL_SSOT_PATH,
+    guardrail_fragments: list[str] | None = None,
+    workstation_path: str | None = None,
+    strict_workstation: bool = False,
     agy_rule_path: str = AGY_RULE_PATH,
     agy_guardrail_path: str = AGY_GUARDRAIL_PATH,
     codex_agents_path: str = CODEX_AGENTS_PATH,
@@ -86,21 +118,53 @@ def sync_policies(
     extra_md_targets: list[str] | None = None,
     check: bool = False,
 ) -> tuple[int, list[str], list[str]]:
-    """Sync or check both SSOT policy and optional skills-guardrail across clients.
+    """Sync or check SSOT policy and composed guardrail fragments across clients.
 
     Returns `(exit_code, synced_paths, drifted_paths)`.
     """
+    ws: dict = {}
+    if workstation_path is not None:
+        ws, ws_err = _load_workstation_profile(workstation_path, strict=strict_workstation)
+        if ws_err:
+            return 2, [], [ws_err]
+
+    env_ssot = os.environ.get("BIFROST_POLICY_SSOT", "").strip()
+    if policy_ssot is None:
+        if env_ssot:
+            policy_ssot = os.path.expanduser(env_ssot)
+        elif ws.get("policy_ssot"):
+            policy_ssot = os.path.expanduser(str(ws["policy_ssot"]))
+        else:
+            policy_ssot = SSOT_PATH
+    if guardrail_fragments is None and "guardrail_fragments" in ws:
+        raw_frags = ws.get("guardrail_fragments")
+        if not isinstance(raw_frags, list) or any(not isinstance(x, str) or not x.strip() for x in raw_frags):
+            return 2, [], ["Workstation profile 'guardrail_fragments' must be a list of non-empty file paths"]
+        guardrail_fragments = [os.path.expanduser(x.strip()) for x in raw_frags]
+
     if not os.path.isfile(policy_ssot):
         return 1, [], [f"SSOT missing: {policy_ssot}"]
     policy_body = _read_text(policy_ssot).strip()
     if SECRET_RE.search(policy_body):
         return 2, [], [f"Secret detected in {policy_ssot}"]
 
-    guardrail_body: str | None = None
-    if guardrail_ssot and os.path.isfile(guardrail_ssot):
-        guardrail_body = _read_text(guardrail_ssot).strip()
-        if SECRET_RE.search(guardrail_body):
+    guardrail_parts: list[str] = []
+    if guardrail_fragments is not None:
+        for fp in guardrail_fragments:
+            if not os.path.isfile(fp):
+                return 1, [], [f"Guardrail fragment missing: {fp}"]
+            part = _read_text(fp).strip()
+            if SECRET_RE.search(part):
+                return 2, [], [f"Secret detected in {fp}"]
+            if part:
+                guardrail_parts.append(part)
+    elif guardrail_ssot and os.path.isfile(guardrail_ssot):
+        part = _read_text(guardrail_ssot).strip()
+        if SECRET_RE.search(part):
             return 2, [], [f"Secret detected in {guardrail_ssot}"]
+        if part:
+            guardrail_parts.append(part)
+    guardrail_body: str | None = "\n\n".join(guardrail_parts) if guardrail_parts else None
 
     agy_policy = (
         "---\n"
@@ -165,9 +229,19 @@ def main(argv: list[str] | None = None) -> int:
         description="Sync SSOT AI providers policy and skills guardrail to Antigravity, Codex, Claude Code, Qwen Code, and GigaCode."
     )
     parser.add_argument("--check", action="store_true", help="Check for drift and secret leaks without modifying files.")
+    parser.add_argument(
+        "--workstation",
+        default=None,
+        help=f"Optional workstation profile JSON composing guardrail fragments (default: {WORKSTATION_CONFIG_PATH} if present).",
+    )
     args = parser.parse_args(argv)
 
-    rc, synced, drifted = sync_policies(check=args.check)
+    explicit_ws = args.workstation is not None
+    if explicit_ws:
+        ws_arg: str | None = args.workstation
+    else:
+        ws_arg = WORKSTATION_CONFIG_PATH if os.path.isfile(WORKSTATION_CONFIG_PATH) else None
+    rc, synced, drifted = sync_policies(workstation_path=ws_arg, strict_workstation=explicit_ws, check=args.check)
     if rc == 2:
         print(f"Error: {drifted[0]}; refusing to sync!", file=sys.stderr)
         return 2

@@ -28,10 +28,19 @@ from typing import Any
 
 _ROLE_UA_RE = re.compile(r"\brole=([A-Za-z0-9_-]+)\b")
 
-BIFROST_BASE_URL = os.environ.get("BIFROST_BASE_URL", "http://127.0.0.1:8088").rstrip("/")
+BIFROST_BASE_URL = (
+    os.environ.get("GATEWAY_BASE_URL") or os.environ.get("BIFROST_BASE_URL") or "http://127.0.0.1:8088"
+).rstrip("/")
 BIFROST_DIR = os.path.join(
     os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"),
     "bifrost",
+)
+AGENT_CONFIG_DIR = os.path.expanduser(
+    os.environ.get("AGENT_CONFIG_HOME")
+    or os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "agent")
+)
+AGENT_GATEWAY_CONFIG_PATH = os.path.expanduser(
+    os.environ.get("AGENT_GATEWAY_CONFIG") or os.path.join(AGENT_CONFIG_DIR, "gateway.json")
 )
 BIFROST_CATALOG_PATH = os.path.expanduser(
     os.environ.get("BIFROST_CATALOG_PATH", "~/.codex/bifrost-catalog.json")
@@ -46,8 +55,11 @@ BIFROST_POLICY_PATH = os.path.expanduser(
     os.environ.get("BIFROST_POLICY_PATH", os.path.join(BIFROST_DIR, "ai-providers-policy.md"))
 )
 BIFROST_ROLES_PATH = os.path.expanduser(
-    os.environ.get("BIFROST_ROLES_PATH", os.path.join(BIFROST_DIR, "roles.json"))
+    os.environ.get("AGENT_ROLES_PATH")
+    or os.environ.get("BIFROST_ROLES_PATH")
+    or os.path.join(BIFROST_DIR, "roles.json")
 )
+_DEFAULT_BIFROST_ROLES_PATH = BIFROST_ROLES_PATH
 BIFROST_HEALTH_PATH = os.path.expanduser(
     os.environ.get("BIFROST_HEALTH_PATH", "~/.cache/bifrost/health.json")
 )
@@ -143,7 +155,7 @@ CHAT_PROVIDERS = {
 }
 
 SERVER_NAME = "bifrost-models"
-SERVER_VERSION = "1.12.0"
+SERVER_VERSION = "1.13.0"
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
 _TRANSPORT_MODE = "inproc"  # Flipped to "mcp-stdio" ONLY inside main()
 _SCRIPT_PATH = os.path.abspath(__file__)
@@ -597,6 +609,128 @@ _SEND_LOCK = threading.Lock()
 _LOG_LOCK = threading.Lock()
 
 
+def _agent_config_dir() -> str:
+    env_cfg = os.environ.get("AGENT_CONFIG_HOME", "").strip()
+    if env_cfg:
+        return os.path.expanduser(env_cfg)
+    xdg_cfg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    base = os.path.expanduser(xdg_cfg) if xdg_cfg else os.path.expanduser("~/.config")
+    return os.path.join(base, "agent")
+
+
+def _load_workstation_config() -> dict[str, Any]:
+    ws_path = os.path.expanduser(
+        os.environ.get("AGENT_WORKSTATION_CONFIG", "").strip()
+        or os.path.join(_agent_config_dir(), "workstation.json")
+    )
+    if not os.path.isfile(ws_path):
+        return {}
+    try:
+        with open(ws_path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _resolve_roles_path(explicit: str | None = None) -> str:
+    if explicit:
+        return os.path.expanduser(explicit)
+    # Honor runtime monkeypatches of module-level BIFROST_ROLES_PATH (e.g., tests)
+    if BIFROST_ROLES_PATH != _DEFAULT_BIFROST_ROLES_PATH:
+        return os.path.expanduser(BIFROST_ROLES_PATH)
+    for env_key in ("AGENT_ROLES_PATH", "BIFROST_ROLES_PATH"):
+        val = os.environ.get(env_key, "").strip()
+        if val:
+            return os.path.expanduser(val)
+    ws = _load_workstation_config()
+    if ws.get("roles_path"):
+        return os.path.expanduser(str(ws["roles_path"]))
+    neutral = os.path.join(_agent_config_dir(), "roles.json")
+    if os.path.isfile(neutral):
+        return neutral
+    return os.path.expanduser(BIFROST_ROLES_PATH)
+
+
+def _resolve_gateway() -> tuple[str, str, str]:
+    """Resolve `(adapter, base_url, api_key)` dynamically from env vars, workstation.json, or gateway.json.
+
+    Supports replaceable adapters: `bifrost` (default), `openai-compatible` (LiteLLM/OpenRouter/vLLM),
+    and `anthropic-compatible`. Env vars take precedence over file config.
+    """
+    adapter = ""
+    base_url = ""
+    api_key = ""
+    ws = _load_workstation_config()
+    cfg_path = os.path.expanduser(
+        os.environ.get("AGENT_GATEWAY_CONFIG", "").strip()
+        or str(ws.get("gateway_config") or "").strip()
+        or os.path.join(_agent_config_dir(), "gateway.json")
+    )
+    if os.path.isfile(cfg_path):
+        try:
+            with open(cfg_path, "r", encoding="utf-8") as fh:
+                cfg = json.load(fh)
+            if isinstance(cfg, dict):
+                adapter = str(cfg.get("adapter") or "").strip().lower()
+                base_url = str(cfg.get("base_url") or "").strip().rstrip("/")
+                key_env = str(cfg.get("api_key_env") or "").strip()
+                if key_env:
+                    api_key = os.environ.get(key_env, "").strip()
+        except Exception:
+            pass
+    env_adapter = os.environ.get("GATEWAY_ADAPTER", "").strip().lower()
+    if env_adapter:
+        adapter = env_adapter
+    env_url = (os.environ.get("GATEWAY_BASE_URL") or "").strip().rstrip("/")
+    if env_url:
+        base_url = env_url
+    env_key = os.environ.get("GATEWAY_API_KEY", "").strip()
+    if env_key:
+        api_key = env_key
+    if not adapter:
+        adapter = "bifrost"
+    if not base_url:
+        base_url = BIFROST_BASE_URL
+    return adapter, base_url, api_key
+
+
+def _gateway_endpoint(kind: str) -> tuple[str, dict[str, str], str]:
+    """Return `(url, auth_headers, adapter)` for `models|chat|responses|anthropic` across replaceable gateways."""
+    adapter, base, api_key = _resolve_gateway()
+    auth: dict[str, str] = {}
+    if adapter == "anthropic-compatible":
+        if api_key:
+            auth["x-api-key"] = api_key
+        auth["anthropic-version"] = "2023-06-01"
+    elif adapter == "openai-compatible":
+        if api_key:
+            auth["Authorization"] = f"Bearer {api_key}"
+    else:
+        if api_key:
+            if kind == "anthropic":
+                auth["x-api-key"] = api_key
+            else:
+                auth["Authorization"] = f"Bearer {api_key}"
+    if adapter == "bifrost":
+        paths = {
+            "models": "/openai/v1/models",
+            "chat": "/openai/v1/chat/completions",
+            "responses": "/openai/v1/responses",
+            "anthropic": "/anthropic/v1/messages",
+        }
+        return f"{base}{paths[kind]}", auth, adapter
+    # OpenAI-compatible (LiteLLM / OpenRouter / vLLM) & Anthropic-compatible
+    v1_prefix = "" if base.endswith("/v1") else "/v1"
+    paths = {
+        "models": f"{v1_prefix}/models",
+        "chat": f"{v1_prefix}/chat/completions",
+        "responses": f"{v1_prefix}/responses",
+        "anthropic": f"{v1_prefix}/messages",
+    }
+    return f"{base}{paths[kind]}", auth, adapter
+
+
 def _build_user_agent(role_val: str) -> str:
     return f"bifrost-mcp/{SERVER_VERSION} role={role_val} transport={_TRANSPORT_MODE}"
 
@@ -705,13 +839,37 @@ def _record_quorum_receipt(
         rec["trace"] = {"traceparent": str(traceparent).strip()}
 
     write_paths: list[str] = []
-    primary = os.path.expanduser(receipts_path or os.environ.get("BIFROST_QUORUM_RECEIPTS_PATH", BIFROST_QUORUM_RECEIPTS_PATH))
-    write_paths.append(primary)
+    adapter, _gw_base, _gw_key = _resolve_gateway()
+    ws = _load_workstation_config()
+    explicit_legacy_env = os.environ.get("BIFROST_QUORUM_RECEIPTS_PATH", "").strip()
+    if receipts_path:
+        write_paths.append(os.path.expanduser(receipts_path))
+    elif explicit_legacy_env:
+        write_paths.append(os.path.expanduser(explicit_legacy_env))
+    elif adapter == "bifrost":
+        write_paths.append(os.path.expanduser(BIFROST_QUORUM_RECEIPTS_PATH))
+
     ev_dir = evidence_receipts_dir or os.environ.get("BIFROST_EVIDENCE_RECEIPTS_DIR", "").strip()
     if ev_dir:
         write_paths.append(os.path.join(os.path.expanduser(ev_dir), "bifrost-quorum.jsonl"))
     elif os.path.isdir(os.path.join(os.getcwd(), ".agent", "receipts")):
         write_paths.append(os.path.join(os.getcwd(), ".agent", "receipts", "bifrost-quorum.jsonl"))
+
+    # Neutral XDG state receipts directory (`AGENT_RECEIPTS_DIR` -> workstation `receipts_dir`
+    # -> `AGENT_STATE_HOME/receipts` -> `${XDG_STATE_HOME:-~/.local/state}/agent/receipts`).
+    # Always persisted & directory-created unless an explicit isolated `receipts_path` arg was passed.
+    st_rdir = os.environ.get("AGENT_RECEIPTS_DIR", "").strip() or str(ws.get("receipts_dir") or "").strip()
+    if st_rdir:
+        write_paths.append(os.path.join(os.path.expanduser(st_rdir), "model-council.jsonl"))
+    elif not receipts_path:
+        st_home = os.environ.get("AGENT_STATE_HOME", "").strip()
+        if st_home:
+            cand_st = os.path.join(os.path.expanduser(st_home), "receipts")
+        else:
+            xdg_st = os.environ.get("XDG_STATE_HOME", "").strip()
+            st_base = os.path.expanduser(xdg_st) if xdg_st else os.path.expanduser("~/.local/state")
+            cand_st = os.path.join(st_base, "agent", "receipts")
+        write_paths.append(os.path.join(cand_st, "model-council.jsonl"))
 
     line = json.dumps(rec, separators=(",", ":"), ensure_ascii=False) + "\n"
     seen_p: set[str] = set()
@@ -1053,13 +1211,13 @@ def _extract_efforts(entry: dict[str, Any]) -> str:
 def tool_list_models(args: dict[str, Any]) -> str:
     provider_filter = (args.get("provider") or "").strip().lower()
     query_filter = (args.get("query") or "").strip().lower()
-    live = bool(args.get("live", False)) or not os.path.isfile(BIFROST_CATALOG_PATH)
+    url, auth_hdrs, adapter = _gateway_endpoint("models")
+    live = bool(args.get("live", False)) or adapter != "bifrost" or not os.path.isfile(BIFROST_CATALOG_PATH)
 
     entries: list[dict[str, str]] = []
     if live:
-        url = f"{BIFROST_BASE_URL}/openai/v1/models"
-        data = _http_json("GET", url, timeout_s=20)
-        source = f"live ({url})"
+        data = _http_json("GET", url, headers=auth_hdrs or None, timeout_s=20)
+        source = f"live:{adapter} ({url})"
         for m in data.get("data") or data.get("models") or []:
             slug = str(m.get("id") or m.get("slug") or "").strip()
             if slug:
@@ -1145,6 +1303,11 @@ def _extract_text_blocks(content: Any) -> str:
 
 
 def _provider_protocol(model: str) -> str:
+    adapter, _base, _key = _resolve_gateway()
+    if adapter == "openai-compatible":
+        return "chat"
+    if adapter == "anthropic-compatible":
+        return "anthropic"
     prov = model.split("/", 1)[0].lower() if "/" in model else ""
     if prov in ANTHROPIC_PROVIDERS or prov == "anthropic" or prov.endswith("-anthropic") or prov.startswith("anthropic-"):
         return "anthropic"
@@ -1154,7 +1317,7 @@ def _provider_protocol(model: str) -> str:
 
 
 def _load_roles(path: str | None = None, *, strict: bool = False) -> dict[str, dict[str, Any]]:
-    rp = path or BIFROST_ROLES_PATH
+    rp = _resolve_roles_path(path)
     if not os.path.isfile(rp):
         return {}
     try:
@@ -1538,7 +1701,7 @@ def _call_anthropic(
     if _streaming_enabled():
         payload["stream"] = True
 
-    url = f"{BIFROST_BASE_URL}/anthropic/v1/messages"
+    url, auth_hdrs, _adapter = _gateway_endpoint("anthropic")
     role_val = role_tag or "direct"
     ua = _build_user_agent(role_val)
     t0 = time.monotonic()
@@ -1552,6 +1715,7 @@ def _call_anthropic(
             "User-Agent": ua,
             "x-bf-prom-role": role_val,
             "x-bf-transport": _TRANSPORT_MODE,
+            **auth_hdrs,
         },
         timeout_s=timeout_s,
         timing=timing,
@@ -1631,7 +1795,7 @@ def _call_chat(
     if _streaming_enabled():
         payload["stream"] = True
 
-    url = f"{BIFROST_BASE_URL}/openai/v1/chat/completions"
+    url, auth_hdrs, _adapter = _gateway_endpoint("chat")
     role_val = role_tag or "direct"
     ua = _build_user_agent(role_val)
     t0 = time.monotonic()
@@ -1640,7 +1804,7 @@ def _call_chat(
         "POST",
         url,
         body=payload,
-        headers={"User-Agent": ua, "x-bf-prom-role": role_val, "x-bf-transport": _TRANSPORT_MODE},
+        headers={"User-Agent": ua, "x-bf-prom-role": role_val, "x-bf-transport": _TRANSPORT_MODE, **auth_hdrs},
         timeout_s=timeout_s,
         timing=timing,
         idle_timeout_s=idle_timeout_s,
@@ -1736,7 +1900,7 @@ def _call_responses(
     if _streaming_enabled():
         payload["stream"] = True
 
-    url = f"{BIFROST_BASE_URL}/openai/v1/responses"
+    url, auth_hdrs, _adapter = _gateway_endpoint("responses")
     role_val = role_tag or "direct"
     ua = _build_user_agent(role_val)
     t0 = time.monotonic()
@@ -1745,7 +1909,7 @@ def _call_responses(
         "POST",
         url,
         body=payload,
-        headers={"User-Agent": ua, "x-bf-prom-role": role_val, "x-bf-transport": _TRANSPORT_MODE},
+        headers={"User-Agent": ua, "x-bf-prom-role": role_val, "x-bf-transport": _TRANSPORT_MODE, **auth_hdrs},
         timeout_s=timeout_s,
         timing=timing,
         idle_timeout_s=idle_timeout_s,
@@ -2219,15 +2383,16 @@ def tool_bifrost_status(args: dict[str, Any]) -> str:
     drift_tag = _check_on_disk_version_drift()
     if drift_tag:
         lines.append(f"Warning: {drift_tag}")
+    models_url, auth_hdrs, adapter = _gateway_endpoint("models")
     try:
-        url = f"{BIFROST_BASE_URL}/openai/v1/models"
-        data = _http_json("GET", url, timeout_s=15)
-        lines.append(f"Gateway: OK ({url} -> HTTP 200, {len(data.get('data') or [])} models)")
+        data = _http_json("GET", models_url, headers=auth_hdrs or None, timeout_s=15)
+        model_list = data.get("data") or data.get("models") or []
+        lines.append(f"Gateway ({adapter}): OK ({models_url} -> HTTP 200, {len(model_list)} models)")
     except Exception as exc:
-        lines.append(f"Gateway: ERROR ({exc})")
+        lines.append(f"Gateway ({adapter}): ERROR ({exc})")
 
     roles = _load_roles()
-    lines.extend(["", f"Roles ({BIFROST_ROLES_PATH}):"])
+    lines.extend(["", f"Roles ({_resolve_roles_path()}):"])
     if roles:
         for rname, spec in roles.items():
             if isinstance(spec, dict):
@@ -2235,6 +2400,10 @@ def tool_bifrost_status(args: dict[str, Any]) -> str:
                 lines.append(f"  - {rname}: {spec.get('model')}{fam}")
     else:
         lines.append("  (none configured)")
+
+    if adapter != "bifrost":
+        lines.extend(["", f"Telemetry: adapter={adapter!r} (Bifrost SQLite budget/logs skipped)."])
+        return "\n".join(lines)
 
     lines.extend(["", "Budgets:"])
     try:

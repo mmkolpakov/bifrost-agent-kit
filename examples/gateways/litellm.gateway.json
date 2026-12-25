@@ -1,0 +1,7 @@
+{
+  "schema_version": 1,
+  "adapter": "openai-compatible",
+  "base_url": "http://127.0.0.1:4000",
+  "api_key_env": "LITELLM_API_KEY",
+  "description": "Drop-in LiteLLM proxy adapter. Swap ~/.config/agent/gateway.json to this file to replace Bifrost without changing roles, councils, or receipt/v1 verification."
+}
