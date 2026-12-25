@@ -273,6 +273,60 @@ class TestAntiGamingAndProvenance(unittest.TestCase):
             self.assertIn("[stale-mcp-server: running=", out)
             self.assertIn("on_disk=9.9.9", out)
 
+    def test_receipt_v1_independence_dual_write_snippet_and_dag_boundary(self) -> None:
+        import ast
+        mcp = _load_script("bifrost_mcp_v112", "scripts/bifrost-mcp-server.py")
+        ic = _load_script("bifrost_ic_v112", "scripts/install-clients.py")
+
+        # 1) DAG import boundary: no script in bifrost-agent-kit imports agent_session_kit or agent_evidence_kit
+        for py in sorted((REPO_ROOT / "scripts").glob("*.py")):
+            tree = ast.parse(py.read_text(encoding="utf-8"), filename=str(py))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        self.assertFalse(alias.name.startswith(("agent_session_kit", "agent_evidence_kit")))
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    self.assertFalse(node.module.startswith(("agent_session_kit", "agent_evidence_kit")))
+
+        # 2) Self-describing receipt/v1 with independence + dual-write to .agent/receipts/
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            legacy_q = td / "quorum-receipts.jsonl"
+            ev_dir = td / ".agent" / "receipts"
+            rid = mcp._record_quorum_receipt(
+                targets=["role:architect", "role:critic", "role:editor"],
+                succeeded=3,
+                total=3,
+                min_quorum=2,
+                quorum_met=True,
+                status="COMPLETE",
+                prompt_text="review diff",
+                models_meta=[
+                    {"target": "role:architect", "model": "codex-sale/gpt-6.3-astra", "provider": "codex-sale", "family": "openai", "ok": True},
+                    {"target": "role:critic", "model": "jetapi/qwen4-max", "provider": "jetapi", "family": "qwen", "ok": True},
+                    {"target": "role:editor", "model": "quanteex-anthropic/claude-opus-5-6", "provider": "quanteex-anthropic", "family": "anthropic", "ok": True},
+                ],
+                receipts_path=str(legacy_q),
+                evidence_receipts_dir=str(ev_dir),
+            )
+            self.assertTrue(rid.startswith("q_"))
+            dual_file = ev_dir / "bifrost-quorum.jsonl"
+            self.assertTrue(legacy_q.is_file())
+            self.assertTrue(dual_file.is_file())
+            rec = json.loads(dual_file.read_text(encoding="utf-8").strip())
+            self.assertEqual(rec["schema_version"], 1)
+            self.assertEqual(rec["kind"], "quorum")
+            self.assertEqual(rec["independence"]["families"], 3)
+            self.assertEqual(rec["independence"]["providers"], 3)
+            self.assertGreater(rec["independence"]["effective_n"], 2.0)
+
+        # 3) presets/clients.json actively consumed by install-clients --emit-snippet (Zero Dead JSON)
+        manifest = ic.load_client_manifest()
+        self.assertIn("codex", manifest["clients"])
+        snip = ic.format_mcp_snippets(["claude-code", "codex"], mcp_bin="/usr/local/bin/bifrost-mcp-server")
+        self.assertIn("claude mcp add", snip)
+        self.assertIn("codex mcp add", snip)
+
 
 if __name__ == "__main__":
     unittest.main()

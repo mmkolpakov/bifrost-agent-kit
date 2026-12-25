@@ -143,7 +143,7 @@ CHAT_PROVIDERS = {
 }
 
 SERVER_NAME = "bifrost-models"
-SERVER_VERSION = "1.11.0"
+SERVER_VERSION = "1.12.0"
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
 _TRANSPORT_MODE = "inproc"  # Flipped to "mcp-stdio" ONLY inside main()
 _SCRIPT_PATH = os.path.abspath(__file__)
@@ -601,6 +601,39 @@ def _build_user_agent(role_val: str) -> str:
     return f"bifrost-mcp/{SERVER_VERSION} role={role_val} transport={_TRANSPORT_MODE}"
 
 
+def _compute_quorum_independence(
+    models: list[dict[str, Any]],
+    *,
+    shared_prefix: bool = True,
+) -> dict[str, Any]:
+    """Compute epistemic independence metrics (`providers`, `families`, `effective_n`) for a quorum."""
+    ok_models = [m for m in models if isinstance(m, dict) and m.get("ok", True)]
+    if not ok_models:
+        return {"providers": 0, "families": 0, "shared_prefix": bool(shared_prefix), "effective_n": 0.0}
+    fam_counts: dict[str, int] = {}
+    provs: set[str] = set()
+    for m in ok_models:
+        prov = str(m.get("provider") or "").strip().lower()
+        if not prov and "/" in str(m.get("model") or ""):
+            prov = str(m["model"]).split("/", 1)[0].strip().lower()
+        if prov:
+            provs.add(prov)
+        fam = str(m.get("family") or "").strip().lower()
+        if not fam:
+            raw_m = str(m.get("model") or m.get("target") or "unknown").strip().lower()
+            fam = raw_m.split("/", 1)[1].strip() if "/" in raw_m else raw_m
+        fam_counts[fam] = fam_counts.get(fam, 0) + 1
+    raw_eff = sum(1.0 + 0.25 * math.log2(cnt) for cnt in fam_counts.values())
+    if shared_prefix and raw_eff > 1.0:
+        raw_eff = 1.0 + (raw_eff - 1.0) * 0.85
+    return {
+        "providers": len(provs),
+        "families": len(fam_counts),
+        "shared_prefix": bool(shared_prefix),
+        "effective_n": round(raw_eff, 2),
+    }
+
+
 def _record_quorum_receipt(
     *,
     targets: list[str],
@@ -610,9 +643,13 @@ def _record_quorum_receipt(
     quorum_met: bool,
     status: str,
     prompt_text: str,
+    models_meta: list[dict[str, Any]] | None = None,
+    shared_prefix: bool = True,
+    traceparent: str | None = None,
     receipts_path: str | None = None,
+    evidence_receipts_dir: str | None = None,
 ) -> str:
-    """Mint a server receipt_id and append metadata-only (no prompt/secrets) JSONL record."""
+    """Mint a self-describing receipt/v1 record and append metadata-only (no prompt/secrets) JSONL."""
     ts_utc = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     prompt_sha = hashlib.sha256(prompt_text.encode("utf-8", errors="replace")).hexdigest()[:16]
     seed = json.dumps(
@@ -630,9 +667,30 @@ def _record_quorum_receipt(
         separators=(",", ":"),
     ).encode("utf-8")
     receipt_id = "q_" + hashlib.sha256(seed).hexdigest()[:12]
-    rec = {
+    m_list = list(models_meta) if models_meta else [{"target": t, "ok": True} for t in targets]
+    independence = _compute_quorum_independence(m_list, shared_prefix=shared_prefix)
+    rec: dict[str, Any] = {
+        "schema_version": 1,
         "receipt_id": receipt_id,
+        "kind": "quorum",
         "recorded_utc": ts_utc,
+        "producer": {
+            "id": "bifrost-agent-kit",
+            "version": SERVER_VERSION,
+            "transport": _TRANSPORT_MODE,
+        },
+        "quorum": {
+            "status": status,
+            "quorum_met": quorum_met,
+            "succeeded": succeeded,
+            "total": total,
+            "min_quorum": min_quorum,
+            "targets": targets,
+        },
+        "models": m_list,
+        "independence": independence,
+        "prompt_sha256": prompt_sha,
+        # Backwards-compatible legacy top-level mirrors (v1.10/v1.11 readers)
         "server_version": SERVER_VERSION,
         "transport": _TRANSPORT_MODE,
         "status": status,
@@ -643,21 +701,37 @@ def _record_quorum_receipt(
         "targets": targets,
         "prompt_sha256_prefix": prompt_sha,
     }
-    target_path = receipts_path or os.environ.get("BIFROST_QUORUM_RECEIPTS_PATH", BIFROST_QUORUM_RECEIPTS_PATH)
-    target_path = os.path.expanduser(target_path)
-    try:
-        parent = os.path.dirname(target_path)
-        if parent:
-            os.makedirs(parent, mode=0o700, exist_ok=True)
-        line = json.dumps(rec, separators=(",", ":"), ensure_ascii=False) + "\n"
-        with _RECEIPTS_LOCK:
-            fd = os.open(target_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-            try:
-                os.write(fd, line.encode("utf-8"))
-            finally:
-                os.close(fd)
-    except OSError as exc:
-        _log(f"Warning: could not persist quorum receipt {receipt_id}: {exc}")
+    if traceparent and str(traceparent).strip():
+        rec["trace"] = {"traceparent": str(traceparent).strip()}
+
+    write_paths: list[str] = []
+    primary = os.path.expanduser(receipts_path or os.environ.get("BIFROST_QUORUM_RECEIPTS_PATH", BIFROST_QUORUM_RECEIPTS_PATH))
+    write_paths.append(primary)
+    ev_dir = evidence_receipts_dir or os.environ.get("BIFROST_EVIDENCE_RECEIPTS_DIR", "").strip()
+    if ev_dir:
+        write_paths.append(os.path.join(os.path.expanduser(ev_dir), "bifrost-quorum.jsonl"))
+    elif os.path.isdir(os.path.join(os.getcwd(), ".agent", "receipts")):
+        write_paths.append(os.path.join(os.getcwd(), ".agent", "receipts", "bifrost-quorum.jsonl"))
+
+    line = json.dumps(rec, separators=(",", ":"), ensure_ascii=False) + "\n"
+    seen_p: set[str] = set()
+    for target_path in write_paths:
+        rp = os.path.abspath(target_path)
+        if rp in seen_p:
+            continue
+        seen_p.add(rp)
+        try:
+            parent = os.path.dirname(rp)
+            if parent:
+                os.makedirs(parent, mode=0o700, exist_ok=True)
+            with _RECEIPTS_LOCK:
+                fd = os.open(rp, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+                try:
+                    os.write(fd, line.encode("utf-8"))
+                finally:
+                    os.close(fd)
+        except OSError as exc:
+            _log(f"Warning: could not persist quorum receipt {receipt_id} to {rp}: {exc}")
     return receipt_id
 
 
@@ -2019,6 +2093,28 @@ def tool_compare_models(args: dict[str, Any]) -> str:
     degraded = bool(failed_labels)
     quorum_met = succeeded >= min_quorum
     status = "COMPLETE" if not degraded else ("DEGRADED" if quorum_met else "INCONCLUSIVE")
+    roles_cfg = _load_roles(strict=False)
+    models_meta: list[dict[str, Any]] = []
+    for i, (lbl, extra) in enumerate(targets):
+        ok_i, txt_i = results[i]
+        m_slug = ""
+        fam = ""
+        if "role" in extra:
+            spec = roles_cfg.get(extra["role"])
+            if isinstance(spec, dict):
+                m_slug = str(spec.get("model") or "")
+                fam = str(spec.get("family") or "")
+        elif "model" in extra:
+            m_slug = str(extra["model"] or "")
+        prov = m_slug.split("/", 1)[0] if "/" in m_slug else ""
+        models_meta.append({
+            "target": lbl,
+            "model": m_slug,
+            "provider": prov,
+            "family": fam,
+            "ok": ok_i,
+            "output_sha256": hashlib.sha256(txt_i.encode("utf-8", errors="replace")).hexdigest()[:16] if ok_i else "",
+        })
     receipt_id = _record_quorum_receipt(
         targets=[lbl for lbl, _ in targets],
         succeeded=succeeded,
@@ -2027,6 +2123,8 @@ def tool_compare_models(args: dict[str, Any]) -> str:
         quorum_met=quorum_met,
         status=status,
         prompt_text=prompt,
+        models_meta=models_meta,
+        shared_prefix=True,
     )
     quorum_parts = [
         f"status={status}",
@@ -2053,6 +2151,7 @@ def tool_compare_models(args: dict[str, Any]) -> str:
 
 
 def tool_run_codex_task(args: dict[str, Any]) -> str:
+    _log("[deprecated] run_codex_task is deprecated in v1.12.0; invoke native harness subagents or `codex exec` directly.")
     prompt = str(args.get("prompt") or "")
     if not prompt:
         raise ValueError("Missing required parameter: prompt")

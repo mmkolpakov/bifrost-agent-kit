@@ -17,6 +17,7 @@ fi
 install -m 755 "$REPO_DIR/scripts/bifrost_health.py" "$BIN_DIR/bifrost_health.py"
 ln -sf "$BIN_DIR/bifrost_health.py" "$BIN_DIR/bifrost-health"
 install -m 755 "$REPO_DIR/scripts/bifrost-mcp-server.py" "$BIN_DIR/bifrost-mcp-server"
+install -m 755 "$REPO_DIR/scripts/bifrost-mcp-http.py" "$BIN_DIR/bifrost-mcp-http"
 install -m 755 "$REPO_DIR/scripts/sync-ai-policy.py" "$BIN_DIR/sync-ai-policy"
 install -m 755 "$REPO_DIR/scripts/probe-models.py" "$BIN_DIR/bifrost-probe-models"
 install -m 755 "$REPO_DIR/scripts/sync-codex-catalog.py" "$BIN_DIR/bifrost-sync-codex-catalog"

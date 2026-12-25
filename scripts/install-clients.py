@@ -1020,6 +1020,52 @@ def check_client_mcps(
     return 1 if (strict and had_err) else 0
 
 
+def load_client_manifest(manifest_path: str | Path | None = None) -> dict[str, Any]:
+    """Load the declarative `presets/clients.json` manifest (Zero Dead JSON)."""
+    candidates: list[Path] = []
+    if manifest_path:
+        candidates.append(Path(os.path.expanduser(str(manifest_path))))
+    here = Path(__file__).resolve().parent
+    candidates.extend([
+        here.parent / "presets" / "clients.json",
+        Path(os.path.expanduser("~/.config/bifrost/clients.json")),
+    ])
+    for cand in candidates:
+        if cand.is_file():
+            data = json.loads(cand.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and isinstance(data.get("clients"), dict):
+                return data
+    return {"schema_version": 1, "clients": {}}
+
+
+def format_mcp_snippets(
+    clients: list[str],
+    *,
+    mcp_bin: str,
+    http_url: str = "http://127.0.0.1:8089/mcp",
+    manifest_path: str | Path | None = None,
+) -> str:
+    """Emit zero-mutation copy-paste MCP snippets and native CLI commands driven by `presets/clients.json`."""
+    manifest = load_client_manifest(manifest_path)
+    cm = manifest.get("clients") or {}
+    lines: list[str] = ["# Bifrost MCP Integration Snippets (read-only; generated from presets/clients.json)"]
+    for cid in clients:
+        meta = cm.get(cid) if isinstance(cm.get(cid), dict) else {}
+        cfg_path = str(meta.get("mcp_config") or "(see client docs)")
+        fmt = str(meta.get("mcp_format") or "json")
+        lines.append(f"\n## {cid} ({fmt}: {cfg_path})")
+        if cid == "claude-code":
+            lines.append(f"# Native CLI (stdio): claude mcp add bifrost-models -- {mcp_bin}")
+            lines.append(f"# Native CLI (HTTP):  claude mcp add --transport http bifrost-models {http_url}")
+        elif cid == "codex":
+            lines.append(f"# Native CLI (stdio): codex mcp add bifrost-models -- {mcp_bin}")
+            lines.append(f"[mcp_servers.bifrost-models]\ncommand = \"{mcp_bin}\"\nenabled = true")
+        else:
+            snippet = {"mcpServers": {"bifrost-models": {"command": mcp_bin, "args": []}}}
+            lines.append(json.dumps(snippet, indent=2))
+    return "\n".join(lines) + "\n"
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         description="Idempotently wire or check the 4 supported Bifrost clients (codex, claude-code, qwen-code, antigravity)."
@@ -1049,6 +1095,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--create-missing", action="store_true", help="Create missing client directories even with --client all.")
     ap.add_argument("--check", action="store_true", help="Report OK/MISSING/STALE/SKIPPED without writing.")
     ap.add_argument("--dry-run", action="store_true", help="Preview changes without writing files.")
+    ap.add_argument("--emit-snippet", action="store_true", help="Emit zero-mutation MCP config snippets / native `mcp add` commands from presets/clients.json.")
     ap.add_argument("--uninstall", action="store_true", help="Remove Bifrost entries (or named --mcp-preset) managed by this installer.")
     args = ap.parse_args(argv)
 
@@ -1065,6 +1112,9 @@ def main(argv: list[str] | None = None) -> int:
     home = Path(os.path.expanduser(args.home)).resolve()
     base_url = args.base_url.rstrip("/")
     mcp_bin = str(Path(os.path.expanduser(args.mcp_bin)).resolve())
+    if args.emit_snippet:
+        sys.stdout.write(format_mcp_snippets(targets, mcp_bin=mcp_bin))
+        return 0
     skip_missing = is_all and not args.create_missing
 
     if args.check_mcp:

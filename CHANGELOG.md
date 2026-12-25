@@ -2,6 +2,16 @@
 
 All notable changes to `bifrost-agent-kit` are documented in this file.
 
+## [1.12.0] - 2026-12-25
+
+- **Self-describing `receipt/v1` + epistemic `independence` metrics (`bifrost-mcp-server.py`):**
+  - `compare_models` now emits full `receipt/v1` records (preserving all legacy v1.10/v1.11 fields for backwards compatibility) including `producer`, `quorum`, `models` (`provider`, `family`, `output_sha256`), and `independence: {providers, families, shared_prefix, effective_n}`.
+  - Added automatic dual-write to `.agent/receipts/bifrost-quorum.jsonl` (when `BIFROST_EVIDENCE_RECEIPTS_DIR` is set or `<cwd>/.agent/receipts` exists) so `agent-evidence-kit` (`aek`) verifies receipts offline with zero `roles.json` lookup.
+- **Optional Streamable HTTP MCP transport (`scripts/bifrost-mcp-http.py`):** thin wrapper over the official Python MCP SDK (`FastMCP(..., stateless_http=True)`) exposing `ask_model`, `compare_models`, `list_models`, and `bifrost_status` with `transport=mcp-http`.
+- **Zero Dead JSON & Phase-0 interoperability hygiene:**
+  - Wired `presets/clients.json` into `scripts/install-clients.py` (`load_client_manifest()`, `--emit-snippet` emitting zero-mutation native `mcp add` commands & snippets).
+  - Marked `run_codex_task` deprecated (stderr notice only; zero stdout change) and added `CONTRIBUTING.md` anti-harness-creep guardrail + CI DAG boundary check.
+
 ## [1.11.0] - 2026-12-25
 
 - **Cross-protocol static-first prefix caching (`bifrost-mcp-server.py`):**
