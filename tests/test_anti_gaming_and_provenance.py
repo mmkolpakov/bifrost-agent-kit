@@ -161,13 +161,7 @@ class TestAntiGamingAndProvenance(unittest.TestCase):
             self.assertTrue(any("skills-guardrail.md" in d for d in drifted2))
             self.assertTrue(any("(guardrail)" in d for d in drifted2))
 
-    def test_clients_manifest_and_eval_yamls_valid(self) -> None:
-        manifest = json.loads((REPO_ROOT / "presets" / "clients.json").read_text(encoding="utf-8"))
-        self.assertEqual(manifest.get("schema_version"), 1)
-        self.assertEqual(
-            set(manifest["clients"].keys()),
-            {"antigravity", "codex", "claude-code", "qwen-code", "gigacode"},
-        )
+    def test_eval_yamls_valid(self) -> None:
         yamls = list((REPO_ROOT / "examples" / "evals").rglob("*.yaml"))
         self.assertGreaterEqual(len(yamls), 4)
         try:
@@ -277,10 +271,9 @@ class TestAntiGamingAndProvenance(unittest.TestCase):
             self.assertIn("[stale-mcp-server: running=", out)
             self.assertIn("on_disk=9.9.9", out)
 
-    def test_receipt_v1_independence_dual_write_snippet_and_dag_boundary(self) -> None:
+    def test_receipt_v1_independence_dual_write_and_dag_boundary(self) -> None:
         import ast
         mcp = _load_script("bifrost_mcp_v112", "scripts/bifrost-mcp-server.py")
-        ic = _load_script("bifrost_ic_v112", "scripts/install-clients.py")
 
         # 1) DAG import boundary: no script in bifrost-agent-kit imports agent_session_kit or agent_evidence_kit
         for py in sorted((REPO_ROOT / "scripts").glob("*.py")):
@@ -323,13 +316,6 @@ class TestAntiGamingAndProvenance(unittest.TestCase):
             self.assertEqual(rec["independence"]["families"], 3)
             self.assertEqual(rec["independence"]["providers"], 3)
             self.assertGreater(rec["independence"]["effective_n"], 2.0)
-
-        # 3) presets/clients.json actively consumed by install-clients --emit-snippet (Zero Dead JSON)
-        manifest = ic.load_client_manifest()
-        self.assertIn("codex", manifest["clients"])
-        snip = ic.format_mcp_snippets(["claude-code", "codex"], mcp_bin="/usr/local/bin/bifrost-mcp-server")
-        self.assertIn("claude mcp add", snip)
-        self.assertIn("codex mcp add", snip)
 
     def test_replaceable_gateway_adapter_workstation_compose_and_zero_askit(self) -> None:
         import re
@@ -534,7 +520,6 @@ class TestAntiGamingAndProvenance(unittest.TestCase):
         mcp = _load_script("bifrost_mcp_v114", "scripts/bifrost-mcp-server.py")
         cat = _load_script("sync_cat_v114", "scripts/sync-codex-catalog.py")
         brk = _load_script("oauth_broker_v114", "scripts/oauth-token-broker.py")
-        inst = _load_script("install_clients_v114", "scripts/install-clients.py")
 
         # 1) sync-codex-catalog generic upgrades (default neutral + opt-in flags + capabilities.modalities)
         raw_models = [
@@ -649,15 +634,7 @@ class TestAntiGamingAndProvenance(unittest.TestCase):
             self.assertEqual(res["access_token"], fake_jwt)
             self.assertEqual(res["expires_in"], 600)
 
-            # 3) PREFIX bin resolution & gateway.json ca_cert_file
-            with mock.patch.dict(os.environ, {"PREFIX": str(td / "work_pref")}, clear=False):
-                for k in ("BIFROST_BIN_DIR", "AGENT_BIN_DIR", "BIFROST_PREFIX"):
-                    os.environ.pop(k, None)
-                self.assertEqual(
-                    inst._default_mcp_bin(),
-                    os.path.abspath(str(td / "work_pref" / "bin" / "bifrost-mcp-server")),
-                )
-
+            # 3) gateway.json ca_cert_file fail-closed check
             gw_ca = td / "gw_ca.json"
             gw_ca.write_text(
                 json.dumps({"schema_version": 1, "adapter": "openai-compatible", "base_url": "https://127.0.0.1:8443", "ca_cert_file": str(td / "missing-ca.pem")}),

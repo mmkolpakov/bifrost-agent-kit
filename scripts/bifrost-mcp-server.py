@@ -178,7 +178,7 @@ CHAT_PROVIDERS = {
 }
 
 SERVER_NAME = "bifrost-models"
-SERVER_VERSION = "1.14.1"
+SERVER_VERSION = "2.0.0"
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
 _TRANSPORT_MODE = "inproc"  # Flipped to "mcp-stdio" ONLY inside main()
 _SCRIPT_PATH = os.path.abspath(__file__)

@@ -12,19 +12,7 @@ Vendor-neutral, zero-secret MCP presets for keeping capability parity across **C
 
 ## Usage
 
-```bash
-# List available presets
-bifrost-install-clients --mcp-preset list
-
-# Preview wiring a preset into Codex & Claude Code
-bifrost-install-clients --client codex,claude-code --mcp-preset code-intel,browser-devtools --dry-run
-
-# Apply idempotently (creates microsecond .bak-* backups, preserves existing OAuth/settings)
-bifrost-install-clients --client codex,claude-code --mcp-preset code-intel,browser-devtools
-
-# Live smoke probe of all configured MCP servers (handshake, tools/list, latency, 100-tool budget check)
-bifrost-install-clients --client codex,claude-code --check-mcp
-```
+Each `presets/mcp/<name>.json` file is a vendor-neutral declarative server list. Copy the relevant server entries into your client config (`~/.codex/config.toml`, `~/.claude.json`, or `~/.gemini/antigravity/mcp_config.json`), or wire them via native `codex mcp add` / `claude mcp add`.
 
 ## Design rules
 

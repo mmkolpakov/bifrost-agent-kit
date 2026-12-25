@@ -68,25 +68,25 @@ cd bifrost-agent-kit
 
 ## Client wiring
 
-Run `bifrost-install-clients --check` to inspect detected clients (`OK`/`MISSING`/`STALE`/`SKIPPED`) or `bifrost-install-clients --dry-run` / `bifrost-install-clients` to wire them idempotently with timestamped backups (`--uninstall` removes managed entries). Manual snippets are also provided:
+Merge the per-client snippets directly, or use an OSS cross-agent setup tool such as [caliber (`caliber-labs/ai-setup`)](https://github.com/caliber-labs/ai-setup) for hooks/rules:
 
 | Client | Setup |
 |---|---|
-| Codex CLI / Desktop | `bifrost-install-clients --client codex` or merge [clients/codex/config.snippet.toml](clients/codex/config.snippet.toml), run `bifrost-sync-codex-catalog`, and install `NO_PROXY` wrappers if needed ([clients/codex/README.md](clients/codex/README.md)) |
-| Claude Code | `bifrost-install-clients --client claude-code` or merge [clients/claude-code/settings.example.json](clients/claude-code/settings.example.json) into `~/.claude/settings.json` |
-| Qwen Code CLI | `bifrost-install-clients --client qwen-code` or merge [clients/qwen-code/settings.example.json](clients/qwen-code/settings.example.json) into `~/.qwen/settings.json` ([clients/qwen-code/README.md](clients/qwen-code/README.md)) |
-| Antigravity / MCP clients | `bifrost-install-clients --client antigravity` or merge [clients/antigravity/mcp_config.example.json](clients/antigravity/mcp_config.example.json) and replace `$HOME` with your absolute home path |
+| Codex CLI / Desktop | Merge [clients/codex/config.snippet.toml](clients/codex/config.snippet.toml), run `bifrost-sync-codex-catalog`, and install `NO_PROXY` wrappers if needed ([clients/codex/README.md](clients/codex/README.md)) |
+| Claude Code | Merge [clients/claude-code/settings.example.json](clients/claude-code/settings.example.json) into `~/.claude/settings.json` |
+| Qwen Code CLI | Merge [clients/qwen-code/settings.example.json](clients/qwen-code/settings.example.json) into `~/.qwen/settings.json` ([clients/qwen-code/README.md](clients/qwen-code/README.md)) |
+| Antigravity / MCP clients | Merge [clients/antigravity/mcp_config.example.json](clients/antigravity/mcp_config.example.json) and replace `$HOME` with your absolute home path |
 
 ## Repository layout
 
 | Path | Purpose |
 |---|---|
 | `bifrost/` | Gateway config template and `NO_PROXY` launcher script |
-| `presets/` | Vendor-neutral protocol templates, domain MCP presets (`presets/mcp/`), and shared skills lockfile example |
+| `presets/` | Vendor-neutral protocol templates, domain MCP presets (`presets/mcp/`), and review guardrail preset |
 | `examples/` | Generic and named provider templates, replaceable gateway configs (`examples/gateways/`), workstation policy profile, starter policy, `roles.json`, Promptfoo evals, and MCP recipes |
 | `skills/` | Portable `agentskills.io` skill (`skills/model-council/SKILL.md`) for multi-family council & prompt-cache discipline |
 | `clients/` | Per-client configuration snippets and wrappers (`codex`, `claude-code`, `qwen-code`, `antigravity`) |
-| `scripts/` | Stdlib Python tools (`bifrost-mcp-server`, `bifrost-mcp-http`, `oauth-token-broker`, `install-clients`, `probe-models`, `sync-codex-catalog`, `sync-roles`, `roles-bench`, `ai-skills-sync`, `sync-ai-policy`, `doctor`) |
+| `scripts/` | Stdlib Python tools (`bifrost-mcp-server`, `bifrost-mcp-http`, `oauth-token-broker`, `probe-models`, `sync-codex-catalog`, `sync-roles`, `sync-ai-policy`, `doctor`) |
 | `systemd/` | User service and catalog sync timer templates |
 | `tests/` | Synthetic unittest suite (`python3 -W error -m unittest`) |
 
@@ -108,7 +108,7 @@ Relocatable installs are supported via `./install.sh --prefix /path/to/prefix` (
 - [docs/troubleshooting.md](docs/troubleshooting.md) — common proxy, prompt-cache, timeout, and thinking-budget fixes
 - [examples/providers/README.md](examples/providers/README.md) — provider templates and third-party gateway disclaimer
 - [SECURITY.md](SECURITY.md), [CHANGELOG.md](CHANGELOG.md), and [CONTRIBUTING.md](CONTRIBUTING.md)
-- Companion projects: [agent-evidence-kit](https://github.com/mmkolpakov/agent-evidence-kit) (offline evidence & `receipt/v1` verifier) and [agent-session-kit](https://github.com/mmkolpakov/agent-session-kit) (session backup, restore, handoff, and L3 conversion). All three repos are independent and compose via plain files and JSON schemas.
+- Companion projects & adopted OSS tools: [agent-evidence-kit](https://github.com/mmkolpakov/agent-evidence-kit) (offline evidence & `receipt/v1` verifier), [agent-session-kit](https://github.com/mmkolpakov/agent-session-kit) (session backup, restore, handoff, and L3 conversion), [caliber (`caliber-labs/ai-setup`)](https://github.com/caliber-labs/ai-setup) (cross-agent skills/hooks setup), [agentsview](https://github.com/wesm/agentsview) (session analytics UI), [headroom](https://github.com/chopratejas/headroom) (context compression proxy), and [cc-safety-net](https://github.com/kenryu42/cc-safety-net) (destructive command guard). All compose via plain files and JSON schemas.
 
 ## Tests
 

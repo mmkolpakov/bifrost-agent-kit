@@ -3,7 +3,10 @@
 ### 1. Routing & Ceremony Budget
 - Prefer `superpowers` (`brainstorming`, `writing-plans`, `test-driven-development`, `systematic-debugging`, `requesting-code-review`) for software/UI/infra delivery, and `ARIS` (`idea-discovery`, `paper-plan`, `proof-writer`, `proof-checker`, `lean-formalize`, `citation-audit`, `paper-claim-audit`, `kill-argument`) for research, literature review, papers, or formal proofs. Combine freely on hybrid tasks under one single checklist.
 - Skip planning ceremonies for non-pivot edits (< ~30 lines), config/typo/doc tweaks, or when a repo's `AGENTS.md` defines its own workflow. Project `AGENTS.md` and direct user instructions override any skill.
-- **Upstream-First (Anti-NIH):** before writing a new `SKILL.md`, check GitHub/`agentskills.io` (skip `NO LICENSE`), pin audited upstream by commit SHA in `skills.lock`, and author only the local/language delta.
+- **Prior-Art Funnel Gate (Buy/Adopt vs Build — Anti-NIH):**
+  - *Tiered scan before writing new tooling/subsystems:* fast-track `≤10` candidates for `150–1000 LOC`; full `50–300` GitHub/registry funnel (`MIT`/`Apache-2.0`/`BSD`) only before starting a new layer or `>1000 LOC` component. Skip on `<150 LOC` fixes.
+  - *Adoptability filter:* require release/activity `≤6 mo`, `≥2` contributors (or established org), passing CI, acceptable license & transitive deps — never adopt raw hype or unmaintained wrappers.
+  - *No churn:* re-run only when an explicit pain signal fires (bug, maintenance drag, major requirement shift) — never on a calendar timer; log rejected candidates in `docs/reviewed-not-adopted.md` so future sessions do not re-audit them.
 
 ### 2. Autonomous Execution Without Human Micromanagement
 - **Keep routine work autonomous:** never pause to ask a human for approval on routine code, tests, refactors, or operational agent-level invariants. Reserve human `GO` strictly for irreversible actions, scientific/architectural direction pivots, and external releases/submissions.

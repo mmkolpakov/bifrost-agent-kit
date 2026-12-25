@@ -2,6 +2,15 @@
 
 All notable changes to `bifrost-agent-kit` are documented in this file.
 
+## [2.0.0] - 2026-12-26
+
+- **Breaking — anti-NIH trim (−2,200+ LOC of commodity wrappers):** removed duplicated client wiring, custom benchmark, and skill-sync engines so `bifrost-agent-kit` stays laser-focused on the local gateway, OAuth loopback broker, model-council MCP, Codex catalog/roles sync, and diagnostics:
+  - Removed `scripts/install-clients.py` and `presets/clients.json` (merge snippets in `clients/` directly or adopt `caliber-labs/ai-setup`).
+  - Removed `scripts/roles-bench.py` (use Promptfoo templates in `examples/evals/` and `bifrost-doctor` SLO diagnostics).
+  - Removed `scripts/ai-skills-sync.py` and `presets/skills/skills.lock.example` (use `agentskills.io` / `caliber-labs/ai-setup`).
+- **Prior-Art Funnel Gate (`presets/skills/AGENTS-skills-guardrail.md`):** replaced legacy `skills.lock` rule with a tiered Buy/Adopt-vs-Build gate (`≤10` fast-track for `150–1000 LOC`, full `50–300` funnel only for new layers/`>1000 LOC`, maintenance/CI/deps adoptability filter, pain-driven refresh only).
+- **Retained unique core:** `bifrost-mcp-server.py`, `bifrost-mcp-http.py`, `oauth-token-broker.py`, `bifrost_health.py`, `probe-models.py`, `doctor.py`, `sync-codex-catalog.py`, `sync-roles.py`, and compact `sync-ai-policy.py` (cross-client SSOT sync including Antigravity `~/.gemini/config/rules/`).
+
 ## [1.14.1] - 2026-12-25
 
 - **Live Bifrost v2.9.2 E2E fixes for OAuth & public GigaChat API templates (`examples/providers/gigachat-public-api.example.json`, `examples/providers/oauth-loopback-broker.example.json`):**

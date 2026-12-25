@@ -36,9 +36,6 @@ SYSTEMD_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 mkdir -p "$BIN_DIR" "$BIFROST_DIR/providers.d" "$BIFROST_DIR/mcp-presets" "$SYSTEMD_DIR"
 chmod 700 "$BIFROST_DIR" "$BIFROST_DIR/providers.d"
 install -m 644 "$REPO_DIR/presets/mcp/"*.json "$BIFROST_DIR/mcp-presets/"
-if [[ -f "$REPO_DIR/presets/clients.json" ]]; then
-  install -m 644 "$REPO_DIR/presets/clients.json" "$BIFROST_DIR/clients.json"
-fi
 
 # 1. Install CLI scripts to $BIN_DIR (default ~/.local/bin, overridable via --prefix / PREFIX / BIFROST_BIN_DIR / AGENT_BIN_DIR)
 install -m 755 "$REPO_DIR/scripts/bifrost_health.py" "$BIN_DIR/bifrost_health.py"
@@ -51,9 +48,6 @@ install -m 755 "$REPO_DIR/scripts/probe-models.py" "$BIN_DIR/bifrost-probe-model
 install -m 755 "$REPO_DIR/scripts/sync-codex-catalog.py" "$BIN_DIR/bifrost-sync-codex-catalog"
 install -m 755 "$REPO_DIR/scripts/sync-roles.py" "$BIN_DIR/bifrost-sync-roles"
 ln -sf "$BIN_DIR/bifrost-sync-roles" "$BIN_DIR/bifrost-resolve-role"
-install -m 755 "$REPO_DIR/scripts/roles-bench.py" "$BIN_DIR/bifrost-roles-bench"
-install -m 755 "$REPO_DIR/scripts/ai-skills-sync.py" "$BIN_DIR/ai-skills-sync"
-install -m 755 "$REPO_DIR/scripts/install-clients.py" "$BIN_DIR/bifrost-install-clients"
 install -m 755 "$REPO_DIR/scripts/doctor.py" "$BIN_DIR/bifrost-doctor"
 install -m 700 "$REPO_DIR/bifrost/run-bifrost.sh" "$BIFROST_DIR/run-bifrost.sh"
 
@@ -94,13 +88,6 @@ if [[ ! -f "$BIFROST_DIR/roles.json" ]]; then
   echo "Created $BIFROST_DIR/roles.json from example."
 fi
 
-AI_SKILLS_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/ai"
-mkdir -p "$AI_SKILLS_DIR"
-if [[ ! -f "$AI_SKILLS_DIR/skills.lock" ]]; then
-  install -m 644 "$REPO_DIR/presets/skills/skills.lock.example" "$AI_SKILLS_DIR/skills.lock"
-  echo "Created $AI_SKILLS_DIR/skills.lock from example."
-fi
-
 # 3. Install systemd --user service and catalog sync timer templates
 sed "s|__HOME__|$HOME|g" "$REPO_DIR/systemd/bifrost.service.template" > "$SYSTEMD_DIR/bifrost.service"
 sed "s|__HOME__|$HOME|g" "$REPO_DIR/systemd/bifrost-sync-catalog.service.template" > "$SYSTEMD_DIR/bifrost-sync-catalog.service"
@@ -111,10 +98,9 @@ if command -v systemctl >/dev/null 2>&1; then
 fi
 
 # 4. Non-destructive schema compatibility check on existing configs (guards mixed-version upgrades)
-python3 - "$BIFROST_DIR/roles.json" "${XDG_CACHE_HOME:-$HOME/.cache}/bifrost/health.json" "$AI_SKILLS_DIR/skills.lock" <<'PY'
-import json, os, re, sys
-roles_p, health_p, lock_p = sys.argv[1:4]
-hdr_re = re.compile(r"^#\s*schema_version\s*=\s*(\d+)(?:\s*(?:#.*)?)?$")
+python3 - "$BIFROST_DIR/roles.json" "${XDG_CACHE_HOME:-$HOME/.cache}/bifrost/health.json" <<'PY'
+import json, os, sys
+roles_p, health_p = sys.argv[1:3]
 for label, p in (("roles.json", roles_p), ("health.json", health_p)):
     if os.path.isfile(p):
         try:
@@ -124,15 +110,6 @@ for label, p in (("roles.json", roles_p), ("health.json", health_p)):
                 print(f"WARNING: {label} ({p}) has unsupported schema_version={sv!r} (expected 1).", file=sys.stderr)
         except Exception as exc:
             print(f"WARNING: Could not parse {label} ({p}): {exc}", file=sys.stderr)
-if os.path.isfile(lock_p):
-    with open(lock_p, encoding="utf-8") as fh:
-        for ln in fh:
-            m = hdr_re.match(ln.strip())
-            if m:
-                sv = int(m.group(1))
-                if sv < 1 or sv > 1:
-                    print(f"WARNING: skills.lock ({lock_p}) has unsupported schema_version={sv} (expected 1).", file=sys.stderr)
-                break
 PY
 
 cat <<EOF
