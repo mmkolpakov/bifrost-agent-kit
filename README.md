@@ -86,7 +86,7 @@ Run `bifrost-install-clients --check` to inspect detected clients (`OK`/`MISSING
 | `examples/` | Generic and named provider templates, replaceable gateway configs (`examples/gateways/`), workstation policy profile, starter policy, `roles.json`, Promptfoo evals, and MCP recipes |
 | `skills/` | Portable `agentskills.io` skill (`skills/model-council/SKILL.md`) for multi-family council & prompt-cache discipline |
 | `clients/` | Per-client configuration snippets and wrappers (`codex`, `claude-code`, `qwen-code`, `antigravity`) |
-| `scripts/` | Stdlib Python tools (`bifrost-mcp-server`, `bifrost-mcp-http`, `install-clients`, `probe-models`, `sync-codex-catalog`, `sync-roles`, `roles-bench`, `ai-skills-sync`, `sync-ai-policy`, `doctor`) |
+| `scripts/` | Stdlib Python tools (`bifrost-mcp-server`, `bifrost-mcp-http`, `oauth-token-broker`, `install-clients`, `probe-models`, `sync-codex-catalog`, `sync-roles`, `roles-bench`, `ai-skills-sync`, `sync-ai-policy`, `doctor`) |
 | `systemd/` | User service and catalog sync timer templates |
 | `tests/` | Synthetic unittest suite (`python3 -W error -m unittest`) |
 
@@ -97,7 +97,10 @@ Run `bifrost-install-clients --check` to inspect detected clients (`OK`/`MISSING
 - `examples/gateways/bifrost.gateway.json` — default local Bifrost gateway
 - `examples/gateways/litellm.gateway.json` — `openai-compatible` adapter for LiteLLM Proxy (or local vLLM)
 - `examples/gateways/openrouter.gateway.json` — `openai-compatible` adapter for OpenRouter
+- `examples/gateways/openai-bridge.gateway.json` — loopback `openai-compatible` adapter (with optional `ca_cert_file`) for restricted environments running a local bridge instead of the Bifrost binary
 - `examples/gateways/workstation.example.json` — `~/.config/agent/workstation.json` profile consumed by `sync-ai-policy` to compose your `policy_ssot` plus any external `guardrail_fragments` (such as `agent-evidence-kit`'s `AGENTS.fragment.md`) across all detected clients in one command
+
+Relocatable installs are supported via `./install.sh --prefix /path/to/prefix` (or `PREFIX` / `BIFROST_BIN_DIR` / `AGENT_BIN_DIR`). For upstream APIs requiring custom OAuth headers (such as per-request `RqUID` UUIDs on the public GigaChat API) or locally refreshed short-lived JWT files, run `bifrost-oauth-broker --config <broker.json>` on `127.0.0.1:8089` and point Bifrost `oauth_key_config.token_url` to `http://127.0.0.1:8089/token` (see `examples/providers/oauth-loopback-broker.example.json` and `examples/providers/gigachat-public-api.example.json`).
 
 ## Documentation and companion repos
 

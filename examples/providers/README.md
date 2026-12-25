@@ -7,6 +7,8 @@ Start with the generic templates below, or adapt one of the named multi-protocol
 - `openai-compatible.example.json` — standard OpenAI Responses + Chat Completions provider block.
 - `anthropic-compatible.example.json` — standard Anthropic Messages provider block with `cache_control` breakpoint injection.
 - `multi-protocol-gateway.example.json` — vendor-neutral reference template (`https://api.example.com`) showing protocol split + CEL redirect.
+- `oauth-loopback-broker.example.json` — generic `oauth_key_config` provider backed by `bifrost-oauth-broker` on `http://127.0.0.1:8089/token`.
+- `gigachat-public-api.example.json` — official public GigaChat API (`gigachat.devices.sberbank.ru/api/v1`) via `bifrost-oauth-broker` (`RqUID` header + `expires_at` ms normalization) and Russian Trusted Root CA.
 
 ## Named third-party gateway examples
 

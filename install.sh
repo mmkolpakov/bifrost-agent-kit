@@ -2,8 +2,35 @@
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CLI_PREFIX=""
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --prefix)
+      if [[ $# -lt 2 || -z "$2" ]]; then
+        echo "Error: --prefix requires a directory argument." >&2
+        exit 2
+      fi
+      CLI_PREFIX="$2"
+      shift 2
+      ;;
+    --prefix=*)
+      CLI_PREFIX="${1#--prefix=}"
+      shift
+      ;;
+    *)
+      echo "Usage: $0 [--prefix DIR]" >&2
+      exit 2
+      ;;
+  esac
+done
+
 BIFROST_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/bifrost"
-BIN_DIR="$HOME/.local/bin"
+if [[ -n "$CLI_PREFIX" ]]; then
+  BIN_DIR="$CLI_PREFIX/bin"
+else
+  BIN_DIR="${BIFROST_BIN_DIR:-${AGENT_BIN_DIR:-${BIFROST_PREFIX:-${PREFIX:-$HOME/.local}}/bin}}"
+fi
 SYSTEMD_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 
 mkdir -p "$BIN_DIR" "$BIFROST_DIR/providers.d" "$BIFROST_DIR/mcp-presets" "$SYSTEMD_DIR"
@@ -13,11 +40,12 @@ if [[ -f "$REPO_DIR/presets/clients.json" ]]; then
   install -m 644 "$REPO_DIR/presets/clients.json" "$BIFROST_DIR/clients.json"
 fi
 
-# 1. Install CLI scripts to ~/.local/bin
+# 1. Install CLI scripts to $BIN_DIR (default ~/.local/bin, overridable via --prefix / PREFIX / BIFROST_BIN_DIR / AGENT_BIN_DIR)
 install -m 755 "$REPO_DIR/scripts/bifrost_health.py" "$BIN_DIR/bifrost_health.py"
 ln -sf "$BIN_DIR/bifrost_health.py" "$BIN_DIR/bifrost-health"
 install -m 755 "$REPO_DIR/scripts/bifrost-mcp-server.py" "$BIN_DIR/bifrost-mcp-server"
 install -m 755 "$REPO_DIR/scripts/bifrost-mcp-http.py" "$BIN_DIR/bifrost-mcp-http"
+install -m 755 "$REPO_DIR/scripts/oauth-token-broker.py" "$BIN_DIR/bifrost-oauth-broker"
 install -m 755 "$REPO_DIR/scripts/sync-ai-policy.py" "$BIN_DIR/sync-ai-policy"
 install -m 755 "$REPO_DIR/scripts/probe-models.py" "$BIN_DIR/bifrost-probe-models"
 install -m 755 "$REPO_DIR/scripts/sync-codex-catalog.py" "$BIN_DIR/bifrost-sync-codex-catalog"

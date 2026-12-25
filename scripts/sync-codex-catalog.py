@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -101,6 +102,10 @@ def _infer_efforts(model_id: str, meta: dict[str, Any]) -> tuple[str, list[dict[
 
 def _infer_modalities(model_id: str, meta: dict[str, Any]) -> list[str]:
     raw = meta.get("input_modalities")
+    if not isinstance(raw, list):
+        caps = meta.get("capabilities")
+        if isinstance(caps, dict) and isinstance(caps.get("modalities"), list):
+            raw = caps["modalities"]
     if isinstance(raw, list):
         mods = [m for m in ("text", "image") if m in raw]
         if mods:
@@ -111,12 +116,26 @@ def _infer_modalities(model_id: str, meta: dict[str, Any]) -> list[str]:
     return ["text"]
 
 
+def _resolve_auto_compact_limit(cw: int, auto_compact_token_limit: int) -> int | None:
+    if auto_compact_token_limit < 0:
+        return None
+    if auto_compact_token_limit == 0:
+        pct85 = int(cw * 85 // 100)
+        headroom = cw - 33_000
+        return max(1, min(pct85, headroom) if headroom > 0 else pct85)
+    return max(1, min(auto_compact_token_limit, cw))
+
+
 def build_catalog_entries(
     raw_models: list[dict[str, Any]],
     health_store: dict[str, Any],
     *,
     show_all: bool = False,
     default_context_window: int = 0,
+    effective_context_percent: int = 95,
+    auto_compact_token_limit: int = -1,
+    tool_mode: str = "",
+    experimental_supported_tools: list[str] | None = None,
     now_ts: float | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
     now = time.time() if now_ts is None else now_ts
@@ -148,42 +167,47 @@ def build_catalog_entries(
         max_cw = _infer_context_window(model_id, m)
         cw = min(max_cw, default_context_window) if default_context_window > 0 else max_cw
         prio = idx + 10000 if eff_status == "degraded" else idx
-
-        merged.append(
-            {
-                "slug": slug,
-                "display_name": f"{badge}·{model_id}{status_tag}",
-                "description": desc,
-                "base_instructions": "",
-                "default_reasoning_level": default_eff,
-                "supported_reasoning_levels": levels,
-                "default_reasoning_summary": "auto",
-                "supports_reasoning_effort_updates": True,
-                "support_verbosity": False,
-                "default_verbosity": None,
-                "truncation_policy": {"mode": "tokens", "limit": 10000},
-                "apply_patch_tool_type": "freeform",
-                "experimental_supported_tools": [],
-                "additional_speed_tiers": [],
-                "supports_search_tool": False,
-                "supports_image_detail_original": False,
-                "supports_experimental_context": False,
-                "include_apps_usage_instructions": False,
-                "include_plugin_usage_instructions": False,
-                "include_skills_usage_instructions": False,
-                "use_responses_lite": False,
-                "shell_type": "unified_exec",
-                "visibility": "list",
-                "supported_in_api": True,
-                "priority": prio,
-                "web_search_tool_type": "text",
-                "context_window": cw,
-                "max_context_window": max_cw,
-                "effective_context_window_percent": 95,
-                "input_modalities": _infer_modalities(model_id, m),
-                "service_tiers": [],
-            }
-        )
+        eff_pct = max(1, min(100, int(effective_context_percent)))
+        exp_tools = list(experimental_supported_tools) if experimental_supported_tools else []
+        entry: dict[str, Any] = {
+            "slug": slug,
+            "display_name": f"{badge}·{model_id}{status_tag}",
+            "description": desc,
+            "base_instructions": "",
+            "default_reasoning_level": default_eff,
+            "supported_reasoning_levels": levels,
+            "default_reasoning_summary": "auto",
+            "supports_reasoning_effort_updates": True,
+            "support_verbosity": False,
+            "default_verbosity": None,
+            "truncation_policy": {"mode": "tokens", "limit": 10000},
+            "apply_patch_tool_type": "freeform",
+            "experimental_supported_tools": exp_tools,
+            "additional_speed_tiers": [],
+            "supports_search_tool": False,
+            "supports_image_detail_original": False,
+            "supports_experimental_context": False,
+            "include_apps_usage_instructions": False,
+            "include_plugin_usage_instructions": False,
+            "include_skills_usage_instructions": False,
+            "use_responses_lite": False,
+            "shell_type": "unified_exec",
+            "visibility": "list",
+            "supported_in_api": True,
+            "priority": prio,
+            "web_search_tool_type": "text",
+            "context_window": cw,
+            "max_context_window": max_cw,
+            "effective_context_window_percent": eff_pct,
+            "input_modalities": _infer_modalities(model_id, m),
+            "service_tiers": [],
+        }
+        compact_lim = _resolve_auto_compact_limit(cw, auto_compact_token_limit)
+        if compact_lim is not None:
+            entry["auto_compact_token_limit"] = compact_lim
+        if tool_mode.strip():
+            entry["tool_mode"] = tool_mode.strip()
+        merged.append(entry)
         stats["included"] += 1
     return merged, stats
 
@@ -222,8 +246,28 @@ def restart_desktop_app() -> None:
         if not still_up:
             break
         time.sleep(0.25)
-    wrapper = os.path.expanduser("~/.local/bin/chatgpt")
-    launcher = wrapper if os.path.isfile(wrapper) and os.access(wrapper, os.X_OK) else "/usr/bin/chatgpt"
+    launcher = ""
+    for env_key in ("BIFROST_BIN_DIR", "AGENT_BIN_DIR"):
+        bdir = os.environ.get(env_key, "").strip()
+        if bdir:
+            cand = os.path.join(os.path.expanduser(bdir), "chatgpt")
+            if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                launcher = cand
+                break
+    if not launcher:
+        for pref_key in ("BIFROST_PREFIX", "PREFIX"):
+            pref = os.environ.get(pref_key, "").strip()
+            if pref:
+                cand = os.path.join(os.path.expanduser(pref), "bin", "chatgpt")
+                if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                    launcher = cand
+                    break
+    if not launcher:
+        wrapper = os.path.expanduser("~/.local/bin/chatgpt")
+        if os.path.isfile(wrapper) and os.access(wrapper, os.X_OK):
+            launcher = wrapper
+        else:
+            launcher = shutil.which("chatgpt") or "/usr/bin/chatgpt"
     subprocess.Popen(
         [launcher],
         stdout=subprocess.DEVNULL,
@@ -292,6 +336,28 @@ def main() -> int:
         help="Optional default context_window cap (e.g. 272000) while keeping max_context_window at full model capacity.",
     )
     parser.add_argument(
+        "--effective-context-percent",
+        type=int,
+        default=95,
+        help="effective_context_window_percent written into catalog entries (1..100, default: 95).",
+    )
+    parser.add_argument(
+        "--auto-compact-token-limit",
+        type=int,
+        default=-1,
+        help="Optional auto_compact_token_limit (-1: omit [default], 0: dynamic min(85%% cw, cw-33000), >0: explicit limit).",
+    )
+    parser.add_argument(
+        "--tool-mode",
+        default="",
+        help="Optional Codex tool_mode override (e.g. 'code_mode_only'). Omitted by default.",
+    )
+    parser.add_argument(
+        "--experimental-supported-tools",
+        default="",
+        help="Optional comma-separated experimental_supported_tools (e.g. 'multi_agent_v2_in_code_mode'). Empty by default.",
+    )
+    parser.add_argument(
         "--notify",
         action="store_true",
         help="Send a desktop notify-send alert when models enter or exit degraded TTL state.",
@@ -305,6 +371,10 @@ def main() -> int:
     args = parser.parse_args()
     if args.default_context_window < 0:
         parser.error("--default-context-window must be >= 0")
+    if not (1 <= args.effective_context_percent <= 100):
+        parser.error("--effective-context-percent must be between 1 and 100")
+    if args.auto_compact_token_limit < -1:
+        parser.error("--auto-compact-token-limit must be >= -1")
 
     out_path = os.path.abspath(os.path.expanduser(args.out))
     if args.if_stale > 0 and os.path.isfile(out_path):
@@ -354,11 +424,16 @@ def main() -> int:
         ingest_from_logs(health_store, args.logs_db)
         save_health(health_store, args.health)
 
+    exp_tools = [t.strip() for t in args.experimental_supported_tools.split(",") if t.strip()]
     merged, stats = build_catalog_entries(
         raw_models,
         health_store,
         show_all=args.show_all,
         default_context_window=args.default_context_window,
+        effective_context_percent=args.effective_context_percent,
+        auto_compact_token_limit=args.auto_compact_token_limit,
+        tool_mode=args.tool_mode,
+        experimental_supported_tools=exp_tools,
     )
     if not merged and os.path.isfile(out_path):
         print("Warning: 0 models left after sync; keeping previous catalog.", file=sys.stderr)

@@ -1,0 +1,39 @@
+{
+  "providers": {
+    "gigachat-public": {
+      "keys": [
+        {
+          "name": "gigachat-public-oauth",
+          "value": "",
+          "models": ["*"],
+          "weight": 1,
+          "use_oauth": true,
+          "oauth_key_config": {
+            "token_url": "http://127.0.0.1:8089/token",
+            "grant_type": "client_credentials",
+            "client_id": "gigachat-broker",
+            "client_secret": "read-from-GIGACHAT_AUTH_KEY-in-broker"
+          }
+        }
+      ],
+      "network_config": {
+        "base_url": "https://gigachat.devices.sberbank.ru/api/v1",
+        "ca_cert_pem": "env.RUSSIAN_TRUSTED_ROOT_CA_PEM",
+        "default_request_timeout_in_seconds": 300,
+        "max_retries": 1,
+        "retry_backoff_initial": 500,
+        "retry_backoff_max": 4000
+      },
+      "custom_provider_config": {
+        "base_provider_type": "openai",
+        "allowed_requests": {
+          "list_models": true,
+          "chat_completion": true,
+          "chat_completion_stream": true,
+          "responses": false,
+          "responses_stream": false
+        }
+      }
+    }
+  }
+}

@@ -2,6 +2,13 @@
 
 All notable changes to `bifrost-agent-kit` are documented in this file.
 
+## [1.14.0] - 2026-12-25
+
+- **Standard Unix `PREFIX` / `BIN_DIR` portability (`install.sh`, `install-clients.py`, `doctor.py`, `sync-codex-catalog.py`, `bifrost-mcp-server.py`):** added `--prefix DIR` plus `BIFROST_PREFIX` / `PREFIX` / `BIFROST_BIN_DIR` / `AGENT_BIN_DIR` resolution across the installer and all helper scripts (removing hardcoded `~/.local/bin` assumptions for restricted/relocatable workspaces).
+- **Stdlib loopback OAuth2/JWT token broker (`scripts/oauth-token-broker.py`, installed as `bifrost-oauth-broker`):** binds strictly to loopback (`127.0.0.1` / `localhost` / `::1`) for Bifrost `oauth_key_config.token_url`, supporting `oauth-client` (with per-request UUID header like `RqUID`, custom `ca_cert_file`, and `expires_at` ms/s normalization), `token-file` (with stdlib JWT `exp` decoding), and `exec` modes without logging credentials.
+- **Gateway custom CA & bridge templates:** added optional `ca_cert_file` (`GATEWAY_CA_CERT_FILE` or `gateway.json`) TLS trust support in `bifrost-mcp-server.py`, plus `examples/providers/oauth-loopback-broker.example.json`, `examples/providers/gigachat-public-api.example.json`, and `examples/gateways/openai-bridge.gateway.json`.
+- **Generic Codex catalog sync upgrades (`scripts/sync-codex-catalog.py`):** added `capabilities.modalities` fallback, `--effective-context-percent`, dynamic `--auto-compact-token-limit 0` (`min(85% cw, cw - 33000)`), and opt-in `--tool-mode` / `--experimental-supported-tools` flags (default neutral).
+
 ## [1.13.1] - 2026-12-25
 
 - **Avoid wasted `+25%` 5m Anthropic cache-write surcharge on stateless one-shots (`bifrost-mcp-server.py`):** `auto_cache_sys` now enables automatic `cache_control` on large `system` blocks only inside stateful `thread_id` sessions (`enable_turn_cache=True`, or opt-in `BIFROST_STATELESS_AUTO_CACHE=1`), preventing unread 5-minute cache writes on one-shot calls while preserving explicit `cache_prefix`/`cache_prefix_files` caching.

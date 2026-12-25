@@ -523,6 +523,169 @@ class TestAntiGamingAndProvenance(unittest.TestCase):
                 )
                 self.assertTrue((ws_rdir / "model-council.jsonl").is_file())
 
+    def test_v114_prefix_portability_oauth_broker_catalog_and_leak_gate(self) -> None:
+        import base64
+        import threading
+        import time
+        import urllib.request
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from typing import Any
+
+        mcp = _load_script("bifrost_mcp_v114", "scripts/bifrost-mcp-server.py")
+        cat = _load_script("sync_cat_v114", "scripts/sync-codex-catalog.py")
+        brk = _load_script("oauth_broker_v114", "scripts/oauth-token-broker.py")
+        inst = _load_script("install_clients_v114", "scripts/install-clients.py")
+
+        # 1) sync-codex-catalog generic upgrades (default neutral + opt-in flags + capabilities.modalities)
+        raw_models = [
+            {
+                "id": "demo/model-large",
+                "context_window": 262144,
+                "capabilities": {"modalities": ["text", "image"]},
+            },
+            {
+                "id": "demo/model-small",
+                "context_window": 16000,
+            },
+        ]
+        entries_def, _ = cat.build_catalog_entries(raw_models, {"entries": {}})
+        by_slug = {e["slug"]: e for e in entries_def}
+        self.assertEqual(by_slug["demo/model-large"]["input_modalities"], ["text", "image"])
+        self.assertNotIn("auto_compact_token_limit", by_slug["demo/model-large"])
+        self.assertNotIn("tool_mode", by_slug["demo/model-large"])
+        self.assertEqual(by_slug["demo/model-large"]["experimental_supported_tools"], [])
+
+        entries_opt, _ = cat.build_catalog_entries(
+            raw_models,
+            {"entries": {}},
+            effective_context_percent=88,
+            auto_compact_token_limit=0,
+            tool_mode="code_mode_only",
+            experimental_supported_tools=["multi_agent_v2_in_code_mode"],
+        )
+        by_slug_opt = {e["slug"]: e for e in entries_opt}
+        self.assertEqual(by_slug_opt["demo/model-large"]["effective_context_window_percent"], 88)
+        self.assertEqual(by_slug_opt["demo/model-large"]["auto_compact_token_limit"], int(262144 * 85 // 100))
+        # Small cw <= 33000 falls back cleanly to 85% instead of negative headroom
+        self.assertEqual(by_slug_opt["demo/model-small"]["auto_compact_token_limit"], int(16000 * 85 // 100))
+        self.assertEqual(by_slug_opt["demo/model-large"]["tool_mode"], "code_mode_only")
+        self.assertEqual(
+            by_slug_opt["demo/model-large"]["experimental_supported_tools"],
+            ["multi_agent_v2_in_code_mode"],
+        )
+
+        # 2) oauth-token-broker: refuses non-loopback host, handles RqUID + expires_at(ms), and token-file JWT exp
+        self.assertEqual(brk.main(["--host", "0.0.0.0", "--config", "/nonexistent.json"]), 2)
+
+        seen_headers: dict[str, str] = {}
+        seen_body: list[str] = []
+
+        class _MockOAuth(BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: Any) -> None:
+                pass
+
+            def do_POST(self) -> None:  # noqa: N802
+                n = int(self.headers.get("Content-Length") or 0)
+                seen_body.append(self.rfile.read(n).decode("utf-8"))
+                seen_headers["rquid"] = str(self.headers.get("RqUID") or "")
+                seen_headers["auth"] = str(self.headers.get("Authorization") or "")
+                exp_ms = int((time.time() + 1800) * 1000)
+                raw = json.dumps({"access_token": "tok_mock_live", "expires_at": exp_ms}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        upstream = ThreadingHTTPServer(("127.0.0.1", 0), _MockOAuth)
+        up_port = upstream.server_address[1]
+        up_t = threading.Thread(target=upstream.serve_forever, daemon=True)
+        up_t.start()
+        try:
+            with mock.patch.dict(os.environ, {"TEST_BASIC_AUTH": "dXNlcjpwYXNz"}, clear=False):
+                broker = brk.TokenBroker({
+                    "mode": "oauth-client",
+                    "token_url": f"http://127.0.0.1:{up_port}/api/v2/oauth",
+                    "basic_auth_env": "TEST_BASIC_AUTH",
+                    "rquid_header": "RqUID",
+                    "scope": "DEMO_SCOPE",
+                    "bypass_proxy": True,
+                })
+                broker_srv = ThreadingHTTPServer(("127.0.0.1", 0), brk.make_handler(broker))
+                b_port = broker_srv.server_address[1]
+                b_t = threading.Thread(target=broker_srv.serve_forever, daemon=True)
+                b_t.start()
+                try:
+                    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                    req = urllib.request.Request(f"http://127.0.0.1:{b_port}/token", data=b"grant_type=client_credentials", method="POST")
+                    with opener.open(req, timeout=5) as resp:
+                        tok_json = json.loads(resp.read().decode("utf-8"))
+                    self.assertEqual(tok_json["access_token"], "tok_mock_live")
+                    self.assertEqual(tok_json["token_type"], "Bearer")
+                    self.assertGreater(tok_json["expires_in"], 1700)
+                    self.assertEqual(seen_headers["auth"], "Basic dXNlcjpwYXNz")
+                    self.assertEqual(len(seen_headers["rquid"]), 36)
+                    self.assertIn("scope=DEMO_SCOPE", seen_body[0])
+                finally:
+                    broker_srv.shutdown()
+                    broker_srv.server_close()
+        finally:
+            upstream.shutdown()
+            upstream.server_close()
+
+        # 2b) token-file mode decodes JWT exp claim via stdlib
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            now = float(int(time.time()))
+            jwt_hdr = base64.urlsafe_b64encode(b'{"alg":"RS256"}').rstrip(b"=").decode("ascii")
+            jwt_pay = base64.urlsafe_b64encode(
+                json.dumps({"sub": "demo", "exp": int(now + 600)}).encode("utf-8")
+            ).rstrip(b"=").decode("ascii")
+            fake_jwt = f"{jwt_hdr}.{jwt_pay}.sig"
+            tf = td / "tok.json"
+            tf.write_text(json.dumps({"access_token": fake_jwt}), encoding="utf-8")
+            fb = brk.TokenBroker({"mode": "token-file", "token_file": str(tf)})
+            res = fb.get_token(now_ts=now)
+            self.assertEqual(res["access_token"], fake_jwt)
+            self.assertEqual(res["expires_in"], 600)
+
+            # 3) PREFIX bin resolution & gateway.json ca_cert_file
+            with mock.patch.dict(os.environ, {"PREFIX": str(td / "work_pref")}, clear=False):
+                for k in ("BIFROST_BIN_DIR", "AGENT_BIN_DIR", "BIFROST_PREFIX"):
+                    os.environ.pop(k, None)
+                self.assertEqual(
+                    inst._default_mcp_bin(),
+                    os.path.abspath(str(td / "work_pref" / "bin" / "bifrost-mcp-server")),
+                )
+
+            gw_ca = td / "gw_ca.json"
+            gw_ca.write_text(
+                json.dumps({"schema_version": 1, "adapter": "openai-compatible", "base_url": "https://127.0.0.1:8443", "ca_cert_file": str(td / "missing-ca.pem")}),
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {"AGENT_GATEWAY_CONFIG": str(gw_ca)}, clear=False):
+                os.environ.pop("GATEWAY_CA_CERT_FILE", None)
+                self.assertEqual(mcp._resolve_gateway_ca_cert(), str(td / "missing-ca.pem"))
+                with self.assertRaises(mcp.BifrostUpstreamError) as cm:
+                    mcp._get_http_opener()
+                self.assertEqual(cm.exception.error_code, "tls_ca_missing")
+
+        # 4) Public repo corporate-overlay leakage gate
+        forbidden_tokens = (
+            "sbrf" + ".ru",
+            "nexus-ci." + "delta",
+            "_XAUTH_" + "PACKED",
+            "gigacode." + "sberbank",
+        )
+        for p in REPO_ROOT.rglob("*"):
+            if not p.is_file() or ".git" in p.parts or "__pycache__" in p.parts:
+                continue
+            if p.name == "test_anti_gaming_and_provenance.py":
+                continue
+            txt = p.read_text(encoding="utf-8", errors="ignore")
+            for tok in forbidden_tokens:
+                self.assertNotIn(tok, txt, f"Corporate overlay token {tok!r} leaked into public file {p}")
+
 
 if __name__ == "__main__":
     unittest.main()

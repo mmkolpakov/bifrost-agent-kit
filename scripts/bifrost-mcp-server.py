@@ -14,6 +14,7 @@ import json
 import math
 import os
 import re
+import shutil
 import sqlite3
 import socket
 import ssl
@@ -141,7 +142,29 @@ BREAKER_COOLDOWNS = (60, 180, 300)
 MAX_IMAGES_PER_CALL = 8
 MAX_IMAGE_BYTES = 10 * 1024 * 1024
 MAX_TOTAL_IMAGE_BYTES = 25 * 1024 * 1024
-CODEX_BIN = os.path.expanduser(os.environ.get("CODEX_BIN", "~/.local/bin/codex"))
+def _default_codex_bin() -> str:
+    explicit = os.environ.get("CODEX_BIN", "").strip()
+    if explicit:
+        return os.path.expanduser(explicit)
+    for env_key in ("BIFROST_BIN_DIR", "AGENT_BIN_DIR"):
+        bdir = os.environ.get(env_key, "").strip()
+        if bdir:
+            cand = os.path.join(os.path.expanduser(bdir), "codex")
+            if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                return cand
+    for pref_key in ("BIFROST_PREFIX", "PREFIX"):
+        pref = os.environ.get(pref_key, "").strip()
+        if pref:
+            cand = os.path.join(os.path.expanduser(pref), "bin", "codex")
+            if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                return cand
+    found = shutil.which("codex")
+    if found:
+        return found
+    return os.path.expanduser("~/.local/bin/codex")
+
+
+CODEX_BIN = _default_codex_bin()
 
 ANTHROPIC_PROVIDERS = {
     x.strip().lower()
@@ -155,7 +178,7 @@ CHAT_PROVIDERS = {
 }
 
 SERVER_NAME = "bifrost-models"
-SERVER_VERSION = "1.13.1"
+SERVER_VERSION = "1.14.0"
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
 _TRANSPORT_MODE = "inproc"  # Flipped to "mcp-stdio" ONLY inside main()
 _SCRIPT_PATH = os.path.abspath(__file__)
@@ -298,6 +321,59 @@ DEFAULT_SERVER_INSTRUCTIONS = (
 )
 
 _DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+_CA_OPENERS_LOCK = threading.Lock()
+_CA_OPENERS: dict[str, urllib.request.OpenerDirector] = {}
+
+
+def _resolve_gateway_ca_cert() -> str | None:
+    """Resolve optional PEM CA bundle path from `GATEWAY_CA_CERT_FILE` or `gateway.json` `ca_cert_file`."""
+    env_ca = os.environ.get("GATEWAY_CA_CERT_FILE", "").strip()
+    if env_ca:
+        return os.path.expanduser(env_ca)
+    ws = _load_workstation_config()
+    cfg_path = os.path.expanduser(
+        os.environ.get("AGENT_GATEWAY_CONFIG", "").strip()
+        or str(ws.get("gateway_config") or "").strip()
+        or os.path.join(_agent_config_dir(), "gateway.json")
+    )
+    if os.path.isfile(cfg_path):
+        try:
+            with open(cfg_path, "r", encoding="utf-8") as fh:
+                cfg = json.load(fh)
+            if isinstance(cfg, dict):
+                ca_val = str(cfg.get("ca_cert_file") or "").strip()
+                if ca_val:
+                    exp = os.path.expanduser(ca_val)
+                    if not os.path.isabs(exp):
+                        exp = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(cfg_path)), exp))
+                    return exp
+        except Exception:
+            pass
+    return None
+
+
+def _get_http_opener() -> urllib.request.OpenerDirector:
+    ca_path = _resolve_gateway_ca_cert()
+    if not ca_path:
+        return _DIRECT_OPENER
+    with _CA_OPENERS_LOCK:
+        cached = _CA_OPENERS.get(ca_path)
+        if cached is not None:
+            return cached
+        if not os.path.isfile(ca_path):
+            raise BifrostUpstreamError(
+                f"Configured gateway ca_cert_file not found: {ca_path}",
+                status_code=None,
+                error_code="tls_ca_missing",
+                transient=False,
+            )
+        ctx = ssl.create_default_context(cafile=ca_path)
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            urllib.request.HTTPSHandler(context=ctx),
+        )
+        _CA_OPENERS[ca_path] = opener
+        return opener
 _THREADS_LOCK = threading.Lock()
 _THREADS: OrderedDict[tuple[str, str], dict[str, Any]] = OrderedDict()
 _THREAD_LOCK_STRIPES = tuple(threading.Lock() for _ in range(MAX_THREADS))
@@ -926,7 +1002,7 @@ def _http_json(
     t_start = time.monotonic()
     deadline = t_start + timeout_s
     try:
-        with _DIRECT_OPENER.open(req, timeout=timeout_s) as resp:
+        with _get_http_opener().open(req, timeout=timeout_s) as resp:
             if not streaming:
                 t_hdr = time.monotonic()
                 raw = resp.read()

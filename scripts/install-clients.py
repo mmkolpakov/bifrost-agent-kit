@@ -1066,6 +1066,21 @@ def format_mcp_snippets(
     return "\n".join(lines) + "\n"
 
 
+def _default_mcp_bin() -> str:
+    for env_key in ("BIFROST_BIN_DIR", "AGENT_BIN_DIR"):
+        bdir = os.environ.get(env_key, "").strip()
+        if bdir:
+            return os.path.abspath(os.path.join(os.path.expanduser(bdir), "bifrost-mcp-server"))
+    for pref_key in ("BIFROST_PREFIX", "PREFIX"):
+        pref = os.environ.get(pref_key, "").strip()
+        if pref:
+            return os.path.abspath(os.path.join(os.path.expanduser(pref), "bin", "bifrost-mcp-server"))
+    found = shutil.which("bifrost-mcp-server")
+    if found:
+        return os.path.abspath(found)
+    return os.path.expanduser("~/.local/bin/bifrost-mcp-server")
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         description="Idempotently wire or check the 4 supported Bifrost clients (codex, claude-code, qwen-code, antigravity)."
@@ -1079,7 +1094,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--base-url", default=DEFAULT_BASE_URL, help=f"Bifrost gateway URL (default: {DEFAULT_BASE_URL}).")
     ap.add_argument(
         "--mcp-bin",
-        default=os.path.expanduser("~/.local/bin/bifrost-mcp-server"),
+        default=_default_mcp_bin(),
         help="Absolute path to bifrost-mcp-server executable.",
     )
     ap.add_argument("--antigravity-config", default=None, help="Explicit Antigravity mcp_config.json path.")

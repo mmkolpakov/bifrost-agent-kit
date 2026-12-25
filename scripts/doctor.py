@@ -7,6 +7,7 @@ import argparse
 import json
 import os
 import re
+import shutil
 import sqlite3
 import stat
 import subprocess
@@ -232,7 +233,24 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[WARN] Could not check /api/config: {e}")
 
     # Check SSOT policy drift if sync-ai-policy is installed
-    sync_bin = os.path.expanduser("~/.local/bin/sync-ai-policy")
+    sync_bin = ""
+    for env_key in ("BIFROST_BIN_DIR", "AGENT_BIN_DIR"):
+        bdir = os.environ.get(env_key, "").strip()
+        if bdir:
+            cand = os.path.join(os.path.expanduser(bdir), "sync-ai-policy")
+            if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                sync_bin = cand
+                break
+    if not sync_bin:
+        for pref_key in ("BIFROST_PREFIX", "PREFIX"):
+            pref = os.environ.get(pref_key, "").strip()
+            if pref:
+                cand = os.path.join(os.path.expanduser(pref), "bin", "sync-ai-policy")
+                if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                    sync_bin = cand
+                    break
+    if not sync_bin:
+        sync_bin = shutil.which("sync-ai-policy") or os.path.expanduser("~/.local/bin/sync-ai-policy")
     if os.path.isfile(sync_bin) and os.access(sync_bin, os.X_OK):
         r = subprocess.run([sync_bin, "--check"], capture_output=True, text=True)
         if r.returncode == 0:

@@ -1,0 +1,8 @@
+{
+  "schema_version": 1,
+  "adapter": "openai-compatible",
+  "base_url": "http://127.0.0.1:8088",
+  "api_key_env": "",
+  "ca_cert_file": "",
+  "description": "Loopback OpenAI-compatible bridge adapter for restricted environments where a local stdlib bridge runs on 127.0.0.1:8088 instead of the Bifrost Go binary. Set ca_cert_file if targeting an HTTPS internal bridge with a custom CA."
+}
