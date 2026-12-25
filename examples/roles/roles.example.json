@@ -18,7 +18,7 @@
     "critic": {
       "model": "openai-logic/replace-with-reasoning-critic",
       "family": "family-c",
-      "reasoning_effort": "high",
+      "reasoning_effort": "medium",
       "fallback_models": ["openai-backup/replace-with-backup-critic-model"],
       "purpose": "Evidence-anchored (path:line, PASS|DEFER|FAIL) cross-family logic, contract, edge-case, and whole-artifact coherence review (engineering verdicts only; never scientific GO)"
     },

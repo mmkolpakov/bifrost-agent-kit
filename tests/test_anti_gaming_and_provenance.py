@@ -203,6 +203,76 @@ class TestAntiGamingAndProvenance(unittest.TestCase):
             self.assertEqual(h.get("x-bf-transport"), "inproc")
             self.assertIn("transport=inproc", h.get("User-Agent", ""))
 
+    def test_static_first_prefix_order_chat_responses_and_anthropic_auto_cache(self) -> None:
+        mcp = _load_script("bifrost_mcp_cache_ord", "scripts/bifrost-mcp-server.py")
+        seen_bodies: dict[str, dict] = {}
+
+        def fake_http(method, url, body=None, headers=None, **kwargs):
+            if "/anthropic/" in url:
+                seen_bodies["anthropic"] = dict(body or {})
+                return {"content": [{"type": "text", "text": "ok"}], "stop_reason": "end_turn", "usage": {"input_tokens": 5, "output_tokens": 2}}
+            if "/chat/completions" in url:
+                seen_bodies["chat"] = dict(body or {})
+                return {"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 5, "completion_tokens": 2}}
+            seen_bodies["responses"] = dict(body or {})
+            return {"output_text": "ok", "status": "completed", "usage": {"input_tokens": 5, "output_tokens": 2}}
+
+        with mock.patch.object(mcp, "_http_json", side_effect=fake_http):
+            mcp._call_chat("quanteex-chat/qwen4-max", [{"role": "user", "content": "hi"}], "DYN_SYS", None, None, None, 30, cache_prefix="STATIC_PREFIX")
+            mcp._call_responses("codex-sale/gpt-6.3-astra", "hi", [{"role": "user", "content": "hi"}], "DYN_SYS", None, None, None, 30, cache_prefix="STATIC_PREFIX")
+            big_sys = "S" * 4200
+            mcp._call_anthropic("quanteex-anthropic/claude-opus-5-6", [{"role": "user", "content": "hi"}], big_sys, 1024, None, 30)
+
+        chat_sys = seen_bodies["chat"]["messages"][0]["content"]
+        self.assertTrue(chat_sys.startswith("STATIC_PREFIX\n\nDYN_SYS"), f"Expected static-first in chat, got: {chat_sys!r}")
+        resp_inst = seen_bodies["responses"]["instructions"]
+        self.assertTrue(resp_inst.startswith("STATIC_PREFIX\n\nDYN_SYS"), f"Expected static-first in responses, got: {resp_inst!r}")
+        anth_sys = seen_bodies["anthropic"]["system"]
+        self.assertIsInstance(anth_sys, list)
+        self.assertEqual(anth_sys[0].get("cache_control"), {"type": "ephemeral"})
+
+    def test_cache_prefix_files_and_stale_mcp_server_drift(self) -> None:
+        mcp = _load_script("bifrost_mcp_files", "scripts/bifrost-mcp-server.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            f1 = td / "grounding.md"
+            f2 = td / "spec.md"
+            f1.write_text("GROUNDING_ALPHA", encoding="utf-8")
+            f2.write_text("SPEC_BETA", encoding="utf-8")
+            binf = td / "bin.dat"
+            binf.write_bytes(b"abc\x00def")
+
+            with self.assertRaises(ValueError):
+                mcp._load_cache_prefix_files([str(binf)])
+            with self.assertRaises(FileNotFoundError):
+                mcp._load_cache_prefix_files([str(td / "missing.md")])
+
+            seen_prefixes: list[str | None] = []
+            def fake_ask(args):
+                seen_prefixes.append(args.get("cache_prefix"))
+                return "ok"
+
+            fake_disk = td / "fake-mcp.py"
+            fake_disk.write_text('SERVER_VERSION = "9.9.9"\n', encoding="utf-8")
+            receipts_file = td / "receipts.jsonl"
+            with mock.patch.dict(os.environ, {"BIFROST_MCP_ON_DISK_PATH": str(fake_disk)}), \
+                 mock.patch.object(mcp, "BIFROST_QUORUM_RECEIPTS_PATH", str(receipts_file)), \
+                 mock.patch.object(mcp, "tool_ask_model", side_effect=fake_ask):
+                out = mcp.tool_compare_models({
+                    "models": ["gw/m1", "gw/m2"],
+                    "prompt": "diff review",
+                    "cache_prefix_files": [str(f1), str(f2), str(f1)],  # duplicate f1 deduped
+                    "cache_prefix": "EXTRA_INLINE",
+                })
+            self.assertEqual(len(seen_prefixes), 2)
+            self.assertEqual(seen_prefixes[0], seen_prefixes[1])
+            self.assertIn("GROUNDING_ALPHA", seen_prefixes[0] or "")
+            self.assertIn("SPEC_BETA", seen_prefixes[0] or "")
+            self.assertEqual((seen_prefixes[0] or "").count("GROUNDING_ALPHA"), 1)
+            self.assertTrue((seen_prefixes[0] or "").endswith("EXTRA_INLINE"))
+            self.assertIn("[stale-mcp-server: running=", out)
+            self.assertIn("on_disk=9.9.9", out)
+
 
 if __name__ == "__main__":
     unittest.main()

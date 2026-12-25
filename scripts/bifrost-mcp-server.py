@@ -143,14 +143,22 @@ CHAT_PROVIDERS = {
 }
 
 SERVER_NAME = "bifrost-models"
-SERVER_VERSION = "1.10.0"
+SERVER_VERSION = "1.11.0"
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
 _TRANSPORT_MODE = "inproc"  # Flipped to "mcp-stdio" ONLY inside main()
+_SCRIPT_PATH = os.path.abspath(__file__)
+_SERVER_VER_RE = re.compile(r'^SERVER_VERSION\s*=\s*"([^"]+)"', re.MULTILINE)
+_ON_DISK_VER_CACHE: list[Any] = [0.0, None]
+_ON_DISK_VER_TTL_S = 30.0
 BIFROST_QUORUM_RECEIPTS_PATH = os.path.expanduser(
     os.environ.get("BIFROST_QUORUM_RECEIPTS_PATH", "~/.cache/bifrost/quorum-receipts.jsonl")
 )
 _RECEIPTS_LOCK = threading.Lock()
 CACHE_HINT_MIN_CHARS = 16000
+ANTHROPIC_AUTO_CACHE_SYSTEM_CHARS = 4096
+MAX_CACHE_PREFIX_FILES = 16
+MAX_CACHE_PREFIX_FILE_BYTES = 512 * 1024
+MAX_CACHE_PREFIX_TOTAL_BYTES = 1024 * 1024
 MAX_THREADS = 64
 MAX_THREAD_TURNS = 40
 _THREAD_ID_RE = re.compile(r"\A[A-Za-z0-9_.:-]{1,64}\Z")
@@ -457,6 +465,12 @@ TOOLS: list[dict[str, Any]] = [
                     "type": "string",
                     "description": "Optional large static context (spec, codebase pack, World Grounding Pack) placed static-first with Anthropic cache_control breakpoints so repeated/long-context calls hit prompt cache instead of cold prefill.",
                 },
+                "cache_prefix_files": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "maxItems": MAX_CACHE_PREFIX_FILES,
+                    "description": "Optional list of local text file paths loaded verbatim as a deterministic, byte-identical static-first cache_prefix (prevents whitespace drift across parallel subagents/waves).",
+                },
                 "cache_ttl": {
                     "type": "string",
                     "enum": ["5m", "1h"],
@@ -499,6 +513,12 @@ TOOLS: list[dict[str, Any]] = [
                 "cache_prefix": {
                     "type": "string",
                     "description": "Optional static-first context pinned with prompt caching across all compared models.",
+                },
+                "cache_prefix_files": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "maxItems": MAX_CACHE_PREFIX_FILES,
+                    "description": "Optional list of local text file paths loaded once and pinned as a byte-identical static-first cache_prefix across all compared models and parallel waves.",
                 },
                 "cache_ttl": {
                     "type": "string",
@@ -1268,6 +1288,81 @@ def _anthropic_cache_control(cache_ttl: str | None) -> dict[str, str]:
     return {"type": "ephemeral"}
 
 
+def _load_cache_prefix_files(raw_paths: Any) -> str | None:
+    """Load local text files deterministically into a byte-identical static cache_prefix block."""
+    if raw_paths is None:
+        return None
+    if not isinstance(raw_paths, list):
+        raise ValueError("'cache_prefix_files' must be a list of local file paths.")
+    if not raw_paths:
+        return None
+    if len(raw_paths) > MAX_CACHE_PREFIX_FILES:
+        raise ValueError(f"Too many cache_prefix_files ({len(raw_paths)} > {MAX_CACHE_PREFIX_FILES}).")
+    seen_real: set[str] = set()
+    chunks: list[str] = []
+    total_bytes = 0
+    for idx, raw in enumerate(raw_paths):
+        if not isinstance(raw, str) or not raw.strip():
+            raise ValueError(f"cache_prefix_files[{idx}] must be a non-empty file path string.")
+        norm_disp = os.path.normpath(os.path.expanduser(raw.strip()))
+        real_p = os.path.realpath(norm_disp)
+        if real_p in seen_real:
+            continue
+        if not os.path.isfile(real_p):
+            raise FileNotFoundError(f"cache_prefix_files[{idx}] not found or not a regular file: {raw}")
+        size = os.path.getsize(real_p)
+        if size > MAX_CACHE_PREFIX_FILE_BYTES:
+            raise ValueError(
+                f"cache_prefix_files[{idx}] exceeds {MAX_CACHE_PREFIX_FILE_BYTES} bytes: {raw} ({size} bytes)."
+            )
+        if total_bytes + size > MAX_CACHE_PREFIX_TOTAL_BYTES:
+            raise ValueError(
+                f"Total cache_prefix_files size exceeds {MAX_CACHE_PREFIX_TOTAL_BYTES} bytes."
+            )
+        with open(real_p, "rb") as fh:
+            data = fh.read()
+        if b"\x00" in data:
+            raise ValueError(f"cache_prefix_files[{idx}] appears to be binary (contains NUL byte): {raw}")
+        text = data.decode("utf-8", errors="replace")
+        total_bytes += len(data)
+        seen_real.add(real_p)
+        chunks.append(f"=== FILE: {norm_disp} ===\n{text}")
+    return "\n\n".join(chunks) if chunks else None
+
+
+def _merge_cache_prefix(raw_prefix: Any, raw_files: Any) -> str | None:
+    files_block = _load_cache_prefix_files(raw_files)
+    text_prefix = str(raw_prefix) if raw_prefix is not None and str(raw_prefix).strip() else None
+    parts = [p for p in (files_block, text_prefix) if p]
+    return "\n\n".join(parts) if parts else None
+
+
+def _check_on_disk_version_drift() -> str | None:
+    """Return a stale-server warning tag if the on-disk MCP script version differs from running SERVER_VERSION."""
+    override = os.environ.get("BIFROST_MCP_ON_DISK_PATH", "").strip()
+    target = os.path.expanduser(override) if override else _SCRIPT_PATH
+    now = time.monotonic()
+    if not override and _ON_DISK_VER_CACHE[1] is not None and (now - _ON_DISK_VER_CACHE[0]) < _ON_DISK_VER_TTL_S:
+        disk_ver = _ON_DISK_VER_CACHE[1]
+    else:
+        disk_ver = ""
+        try:
+            if os.path.isfile(target):
+                with open(target, "r", encoding="utf-8", errors="replace") as fh:
+                    head = fh.read(16384)
+                m = _SERVER_VER_RE.search(head)
+                if m:
+                    disk_ver = m.group(1).strip()
+        except OSError:
+            disk_ver = ""
+        if not override:
+            _ON_DISK_VER_CACHE[0] = now
+            _ON_DISK_VER_CACHE[1] = disk_ver
+    if disk_ver and disk_ver != SERVER_VERSION:
+        return f"[stale-mcp-server: running={SERVER_VERSION} on_disk={disk_ver} — reload MCP]"
+    return None
+
+
 def _format_timing(total_ms: int, *, queue_ms: int = 0, timing: dict[str, int] | None = None) -> str:
     """Format total call duration with optional queue/TTFB/stream breakdown."""
     parts: list[str] = []
@@ -1338,7 +1433,9 @@ def _call_anthropic(
         "max_tokens": eff_max_tokens,
         "messages": anth_msgs,
     }
-    if cache_prefix or (enable_turn_cache and sys_parts):
+    sys_joined = "\n\n".join(sys_parts) if sys_parts else ""
+    auto_cache_sys = bool(not cache_prefix and len(sys_joined) >= ANTHROPIC_AUTO_CACHE_SYSTEM_CHARS)
+    if cache_prefix or ((enable_turn_cache or auto_cache_sys) and sys_parts):
         sys_blocks: list[dict[str, Any]] = []
         if cache_prefix:
             # Static-first: place pinned cache_prefix BEFORE any dynamic system prompt so
@@ -1349,16 +1446,16 @@ def _call_anthropic(
                 "cache_control": dict(cc),
             })
             if sys_parts:
-                sys_blocks.append({"type": "text", "text": "\n\n".join(sys_parts)})
+                sys_blocks.append({"type": "text", "text": sys_joined})
         elif sys_parts:
             sys_blocks.append({
                 "type": "text",
-                "text": "\n\n".join(sys_parts),
+                "text": sys_joined,
                 "cache_control": dict(cc),
             })
         payload["system"] = sys_blocks
     elif sys_parts:
-        payload["system"] = "\n\n".join(sys_parts)
+        payload["system"] = sys_joined
     if temperature is not None:
         payload["temperature"] = float(temperature)
     anth_eff = _anthropic_effort(model, reasoning_effort)
@@ -1437,7 +1534,8 @@ def _call_chat(
     queue_ms: int = 0,
     idle_timeout_s: float = DEFAULT_STREAM_IDLE_TIMEOUT_S,
 ) -> tuple[str, str]:
-    sys_chunks = [c for c in (system, cache_prefix) if c]
+    # Static-first: place cache_prefix BEFORE dynamic system instructions so prefix caches survive role/system tweaks.
+    sys_chunks = [c for c in (cache_prefix, system) if c]
     chat_msgs: list[dict[str, Any]] = ([{"role": "system", "content": "\n\n".join(sys_chunks)}] if sys_chunks else []) + [dict(m) for m in msgs]
     if images:
         target_idx = next((i for i in range(len(chat_msgs) - 1, -1, -1) if chat_msgs[i]["role"] == "user"), None)
@@ -1527,7 +1625,8 @@ def _call_responses(
     queue_ms: int = 0,
     idle_timeout_s: float = DEFAULT_STREAM_IDLE_TIMEOUT_S,
 ) -> tuple[str, str]:
-    sys_parts = [c for c in (system, cache_prefix) if c]
+    # Static-first: place cache_prefix BEFORE dynamic system instructions so prefix caches survive role/system tweaks.
+    sys_parts = [c for c in (cache_prefix, system) if c]
     non_sys: list[dict[str, Any]] = []
     for m in msgs:
         if m["role"] == "system":
@@ -1758,8 +1857,7 @@ def tool_ask_model(args: dict[str, Any]) -> str:
     idle_timeout_s = role_idle if role_idle is not None else DEFAULT_STREAM_IDLE_TIMEOUT_S
     eff_max_tokens = explicit_max_tokens if explicit_max_tokens is not None else role_max_tokens
     thread_id = _validate_thread_id(args.get("thread_id"))
-    raw_prefix = args.get("cache_prefix")
-    cache_prefix = str(raw_prefix) if raw_prefix is not None and str(raw_prefix).strip() else None
+    cache_prefix = _merge_cache_prefix(args.get("cache_prefix"), args.get("cache_prefix_files"))
     cache_ttl = args.get("cache_ttl")
     if cache_ttl is not None and str(cache_ttl).strip().lower() not in ("5m", "1h"):
         raise ValueError(f"Invalid cache_ttl {cache_ttl!r}: expected '5m' or '1h'.")
@@ -1829,8 +1927,11 @@ def tool_ask_model(args: dict[str, Any]) -> str:
         ):
             footer = (
                 f"{footer} [cache-hint: prompt >=16KB without cache_prefix/thread_id; "
-                "pass static context in cache_prefix + thread_id for multi-round cache reuse]"
+                "pass static context via cache_prefix_files or cache_prefix + thread_id for multi-round cache reuse]"
             )
+        drift_tag = _check_on_disk_version_drift()
+        if drift_tag:
+            footer = f"{footer} {drift_tag}"
         return f"{text.strip() if text else '(empty response)'}\n\n{footer}"
 
     last_exc: Exception | None = None
@@ -1885,10 +1986,12 @@ def tool_compare_models(args: dict[str, Any]) -> str:
             raise ValueError(f"'min_quorum' must be an integer in [1, {len(targets)}], got {raw_quorum!r}.")
         min_quorum = raw_quorum
 
+    # Resolve cache_prefix_files ONCE before fan-out so all compared models get byte-identical static prefix.
+    merged_prefix = _merge_cache_prefix(args.get("cache_prefix"), args.get("cache_prefix_files"))
     shared = {
         "prompt": prompt,
         "system": args.get("system"),
-        "cache_prefix": args.get("cache_prefix"),
+        "cache_prefix": merged_prefix,
         "cache_ttl": args.get("cache_ttl"),
         "thread_id": args.get("thread_id"),
         "reset_thread": bool(args.get("reset_thread", False)),
@@ -1937,10 +2040,13 @@ def tool_compare_models(args: dict[str, Any]) -> str:
         quorum_parts.append(f"failed={','.join(safe_failed)}")
     quorum_parts.extend([f"receipt_id={receipt_id}", f"transport={_TRANSPORT_MODE}"])
     header = f"[quorum: {' '.join(quorum_parts)}]"
+    drift_tag = _check_on_disk_version_drift()
+    if drift_tag:
+        header += f"\n{drift_tag}"
     if len(prompt) >= CACHE_HINT_MIN_CHARS and not shared["cache_prefix"] and not shared["thread_id"]:
         header += (
             "\n[cache-hint: prompt >=16KB without cache_prefix/thread_id; "
-            "split static grounding pack into cache_prefix for multi-round cache reuse]"
+            "pass shared grounding files via cache_prefix_files or cache_prefix (+ cache_ttl='1h' for waves >5m apart)]"
         )
     body = "\n\n---\n\n".join(f"## {label}\n\n{results[i][1]}" for i, (label, _) in enumerate(targets))
     return f"{header}\n\n{body}"
@@ -2011,6 +2117,9 @@ def _parse_tool_call_names(raw: Any) -> list[str]:
 def tool_bifrost_status(args: dict[str, Any]) -> str:
     days = max(1, min(365, int(args.get("days") or 7)))
     lines: list[str] = []
+    drift_tag = _check_on_disk_version_drift()
+    if drift_tag:
+        lines.append(f"Warning: {drift_tag}")
     try:
         url = f"{BIFROST_BASE_URL}/openai/v1/models"
         data = _http_json("GET", url, timeout_s=15)

@@ -2,6 +2,15 @@
 
 All notable changes to `bifrost-agent-kit` are documented in this file.
 
+## [1.11.0] - 2026-12-25
+
+- **Cross-protocol static-first prefix caching (`bifrost-mcp-server.py`):**
+  - Fixed prefix ordering in `_call_chat` and `_call_responses` from `(system, cache_prefix)` to `(cache_prefix, system)` (matching `_call_anthropic`), so minor system/role prompt variations no longer bust prompt caches on Qwen, Grok, DeepSeek, Kimi, or GPT.
+  - Added `cache_prefix_files` (`list[str]`, up to 16 local UTF-8 files, bounded at 512 KiB/file and 1 MiB total) to both `ask_model` and `compare_models` (resolved once before parallel fan-out), enabling parallel subagents and multi-wave councils to share byte-identical static prefixes without copy drift.
+  - Enabled automatic Anthropic `cache_control` on large `system` blocks (`>= 4096` chars) when `cache_prefix` is omitted.
+- **Stale MCP server drift detection (`bifrost-mcp-server.py`):** detects when the on-disk script's `SERVER_VERSION` is newer than the running process and surfaces `[stale-mcp-server: running=... on_disk=... — reload MCP]` in `bifrost_status` and tool footers so pending MCP reloads never go unnoticed.
+- **Critic tail-latency default & operational grounding rules:** changed `critic.reasoning_effort` default from `"high"` to `"medium"` in `examples/roles/roles.example.json` (cutting 240s+ decode tails without truncating reasoning via `max_tokens`), and updated `presets/skills/AGENTS-skills-guardrail.md` with explicit URL-scoped deployment claims, live-timeout / `STALE-CACHE` rules, and `cache_prefix_files` + `cache_ttl="1h"` wave guidance.
+
 ## [1.10.0] - 2026-12-25
 
 - **Transport provenance (`mcp-stdio` vs `inproc`) & server quorum receipts (`bifrost-mcp-server.py`, `doctor.py`):**

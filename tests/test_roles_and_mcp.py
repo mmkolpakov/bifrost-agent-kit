@@ -694,7 +694,7 @@ class TestMcpRolesAndAnthropicTruncation(unittest.TestCase):
                 "cache_prefix": "STATIC_PACK",
                 "prompt": "Q",
             })
-            self.assertEqual(m4.call_args.kwargs["body"]["instructions"], "SYS\n\nSTATIC_PACK")
+            self.assertEqual(m4.call_args.kwargs["body"]["instructions"], "STATIC_PACK\n\nSYS")
 
         # Concurrent calls on the SAME (thread_id, model) must serialize cleanly (zero lost updates)
         import concurrent.futures as cf
