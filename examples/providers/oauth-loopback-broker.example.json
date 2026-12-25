@@ -7,7 +7,6 @@
           "value": "",
           "models": ["*"],
           "weight": 1,
-          "use_oauth": true,
           "oauth_key_config": {
             "token_url": "http://127.0.0.1:8089/token",
             "grant_type": "client_credentials",
@@ -17,7 +16,7 @@
         }
       ],
       "network_config": {
-        "base_url": "https://api.vendor.example/v1",
+        "base_url": "https://api.vendor.example",
         "default_request_timeout_in_seconds": 300,
         "max_retries": 1,
         "retry_backoff_initial": 500,

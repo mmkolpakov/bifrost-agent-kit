@@ -2,6 +2,12 @@
 
 All notable changes to `bifrost-agent-kit` are documented in this file.
 
+## [1.14.1] - 2026-12-25
+
+- **Live Bifrost v2.9.2 E2E fixes for OAuth & public GigaChat API templates (`examples/providers/gigachat-public-api.example.json`, `examples/providers/oauth-loopback-broker.example.json`):**
+  - Updated official public GigaChat API `base_url` from retired `gigachat.devices.sberbank.ru/api/v1` to `https://api.giga.chat` (and `https://api.vendor.example` in the generic template) — without a trailing `/v1`, because Bifrost automatically appends `/v1/models` and `/v1/chat/completions` for `base_provider_type: "openai"` (trailing `/v1` caused upstream `/v1/v1/*` 404s in live testing).
+  - Removed the non-existent `use_oauth` key field (Bifrost enables OAuth directly from `oauth_key_config`).
+
 ## [1.14.0] - 2026-12-25
 
 - **Standard Unix `PREFIX` / `BIN_DIR` portability (`install.sh`, `install-clients.py`, `doctor.py`, `sync-codex-catalog.py`, `bifrost-mcp-server.py`):** added `--prefix DIR` plus `BIFROST_PREFIX` / `PREFIX` / `BIFROST_BIN_DIR` / `AGENT_BIN_DIR` resolution across the installer and all helper scripts (removing hardcoded `~/.local/bin` assumptions for restricted/relocatable workspaces).

@@ -670,7 +670,19 @@ class TestAntiGamingAndProvenance(unittest.TestCase):
                     mcp._get_http_opener()
                 self.assertEqual(cm.exception.error_code, "tls_ca_missing")
 
-        # 4) Public repo corporate-overlay leakage gate
+        # 4) Public repo corporate-overlay leakage gate & live-verified OAuth provider schema invariants
+        for tmpl_name, expected_base in (
+            ("oauth-loopback-broker.example.json", "https://api.vendor.example"),
+            ("gigachat-public-api.example.json", "https://api.giga.chat"),
+        ):
+            tdata = json.loads((REPO_ROOT / "examples" / "providers" / tmpl_name).read_text(encoding="utf-8"))
+            prov_obj = next(iter(tdata["providers"].values()))
+            self.assertEqual(prov_obj["network_config"]["base_url"], expected_base)
+            self.assertFalse(prov_obj["network_config"]["base_url"].endswith("/v1"))
+            for kobj in prov_obj["keys"]:
+                self.assertNotIn("use_oauth", kobj)
+                self.assertIn("oauth_key_config", kobj)
+
         forbidden_tokens = (
             "sbrf" + ".ru",
             "nexus-ci." + "delta",
