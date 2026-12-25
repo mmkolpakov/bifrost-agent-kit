@@ -1,0 +1,54 @@
+{
+  "schema_version": 1,
+  "description": "Single declarative client manifest shared across Bifrost policy sync, MCP installation, and cross-client parity checks.",
+  "clients": {
+    "antigravity": {
+      "mcp_format": "json",
+      "mcp_config": "~/.gemini/antigravity/mcp_config.json",
+      "mcp_config_fallbacks": ["~/.config/Antigravity/User/mcp.json"],
+      "policy_target": "~/.gemini/config/rules/bifrost-providers.md",
+      "guardrail_target": "~/.gemini/config/rules/skills-guardrail.md",
+      "policy_format": "frontmatter_rule",
+      "prompt_hook_support": false,
+      "session_support": ["L1", "L2", "L3"]
+    },
+    "codex": {
+      "mcp_format": "toml",
+      "mcp_config": "~/.codex/config.toml",
+      "policy_target": "~/.codex/AGENTS.md",
+      "guardrail_target": "~/.codex/AGENTS.md",
+      "policy_format": "managed_block",
+      "prompt_hook_support": true,
+      "hook_config": "~/.codex/hooks.json",
+      "session_support": ["L1", "L2", "L3"]
+    },
+    "claude-code": {
+      "mcp_format": "json",
+      "mcp_config": "~/.claude.json",
+      "policy_target": "~/.claude/CLAUDE.md",
+      "guardrail_target": "~/.claude/CLAUDE.md",
+      "policy_format": "managed_block",
+      "prompt_hook_support": true,
+      "hook_config": "~/.claude/settings.json",
+      "session_support": ["L1", "L2", "L3"]
+    },
+    "qwen-code": {
+      "mcp_format": "json",
+      "mcp_config": "~/.qwen/settings.json",
+      "policy_target": "~/.qwen/QWEN.md",
+      "guardrail_target": "~/.qwen/QWEN.md",
+      "policy_format": "managed_block",
+      "prompt_hook_support": false,
+      "session_support": ["L1", "L2", "L3"]
+    },
+    "gigacode": {
+      "mcp_format": "json",
+      "mcp_config": "~/.gigacode/settings.json",
+      "policy_target": "~/.gigacode/AGENTS.md",
+      "guardrail_target": "~/.gigacode/AGENTS.md",
+      "policy_format": "managed_block",
+      "prompt_hook_support": false,
+      "session_support": ["L1", "L2", "L3"]
+    }
+  }
+}

@@ -1,0 +1,208 @@
+"""Adversarial anti-gaming, transport provenance, dual-SSOT sync, and manifest tests."""
+
+from __future__ import annotations
+
+import importlib.machinery
+import importlib.util
+import json
+import os
+import sqlite3
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _load_script(name: str, rel: str):
+    path = REPO_ROOT / rel
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    spec = importlib.util.spec_from_loader(name, loader)
+    assert spec is not None
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+class TestAntiGamingAndProvenance(unittest.TestCase):
+    def test_inproc_sourcefileloader_tagged_distinct_from_mcp_stdio(self) -> None:
+        mcp = _load_script("bifrost_mcp_prov", "scripts/bifrost-mcp-server.py")
+        # Direct SourceFileLoader import MUST report transport=inproc (never impersonate mcp-stdio!)
+        self.assertEqual(mcp._TRANSPORT_MODE, "inproc")
+        self.assertIn("transport=inproc", mcp._build_user_agent("critic"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            qlog = Path(tmp) / "quorum-receipts.jsonl"
+            with mock.patch.dict(os.environ, {"BIFROST_QUORUM_RECEIPTS_PATH": str(qlog)}):
+                with mock.patch.object(mcp, "tool_ask_model", side_effect=["VERDICT: PASS", "VERDICT: PASS"]):
+                    out = mcp.tool_compare_models({
+                        "models": ["prov/m1", "prov/m2"],
+                        "prompt": "review this",
+                    })
+            self.assertIn("transport=inproc", out)
+            self.assertIn("receipt_id=q_", out)
+            lines = [json.loads(ln) for ln in qlog.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertEqual(len(lines), 1)
+            self.assertEqual(lines[0]["transport"], "inproc")
+            self.assertTrue(lines[0]["quorum_met"])
+            self.assertTrue(lines[0]["receipt_id"].startswith("q_"))
+            # Must never persist raw prompt text in receipts log
+            self.assertNotIn("review this", qlog.read_text(encoding="utf-8"))
+
+    def test_large_prompt_without_cache_prefix_emits_cache_hint(self) -> None:
+        mcp = _load_script("bifrost_mcp_hint", "scripts/bifrost-mcp-server.py")
+        big_prompt = "A" * 17000
+        with tempfile.TemporaryDirectory() as tmp:
+            qlog = Path(tmp) / "q.jsonl"
+            with mock.patch.dict(os.environ, {"BIFROST_QUORUM_RECEIPTS_PATH": str(qlog)}):
+                with mock.patch.object(mcp, "tool_ask_model", side_effect=["ok1", "ok2"]):
+                    out_no_prefix = mcp.tool_compare_models({
+                        "models": ["p/a", "p/b"],
+                        "prompt": big_prompt,
+                    })
+                    out_with_prefix = mcp.tool_compare_models({
+                        "models": ["p/a", "p/b"],
+                        "prompt": big_prompt,
+                        "cache_prefix": "static context",
+                    })
+            self.assertIn("[cache-hint:", out_no_prefix)
+            self.assertNotIn("[cache-hint:", out_with_prefix)
+
+    def test_doctor_flags_transport_inproc_bypass_in_logs_db(self) -> None:
+        doc = _load_script("bifrost_doctor_prov", "scripts/doctor.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "logs.db"
+            con = sqlite3.connect(str(db))
+            con.execute(
+                "CREATE TABLE logs (timestamp TEXT, provider TEXT, model TEXT, status TEXT, stop_reason TEXT, "
+                "latency REAL, prompt_tokens INT, cached_read_tokens INT, cost REAL, user_agent TEXT)"
+            )
+            con.execute(
+                "INSERT INTO logs VALUES (datetime('now'), 'jetapi', 'qwen4-max', 'success', 'stop', "
+                "12000.0, 5000, 0, 0.01, 'bifrost-mcp/1.10.0 role=critic transport=inproc')"
+            )
+            con.commit()
+            con.close()
+            slo = doc.evaluate_slo_window(str(db), hours=2)
+            self.assertEqual(slo["inproc_calls"], 1)
+            self.assertTrue(any("transport=inproc" in b for b in slo["breaches"]))
+
+    def test_sync_ai_policy_syncs_and_checks_both_policy_and_guardrail(self) -> None:
+        sp = _load_script("sync_ai_policy_mod", "scripts/sync-ai-policy.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pol = root / "ai-providers-policy.md"
+            grd = root / "skills-guardrail.md"
+            pol.write_text("# Policy\nUse bifrost-models.\n", encoding="utf-8")
+            grd.write_text("# Guardrail\nNo self-attested PASS.\n", encoding="utf-8")
+
+            agy_pol = root / "agy" / "bifrost-providers.md"
+            agy_grd = root / "agy" / "skills-guardrail.md"
+            codex_md = root / "codex" / "AGENTS.md"
+            claude_md = root / "claude" / "CLAUDE.md"
+            qwen_md = root / "qwen" / "QWEN.md"
+
+            # Before sync: check fails with drift on all targets
+            rc_pre, _, drifted = sp.sync_policies(
+                policy_ssot=str(pol),
+                guardrail_ssot=str(grd),
+                agy_rule_path=str(agy_pol),
+                agy_guardrail_path=str(agy_grd),
+                codex_agents_path=str(codex_md),
+                claude_md_path=str(claude_md),
+                extra_md_targets=[str(qwen_md)],
+                check=True,
+            )
+            self.assertEqual(rc_pre, 1)
+            self.assertGreaterEqual(len(drifted), 5)
+
+            # Sync both SSOTs
+            rc_sync, synced, _ = sp.sync_policies(
+                policy_ssot=str(pol),
+                guardrail_ssot=str(grd),
+                agy_rule_path=str(agy_pol),
+                agy_guardrail_path=str(agy_grd),
+                codex_agents_path=str(codex_md),
+                claude_md_path=str(claude_md),
+                extra_md_targets=[str(qwen_md)],
+                check=False,
+            )
+            self.assertEqual(rc_sync, 0)
+            self.assertEqual(len(synced), 5)
+
+            # Post-sync check returns 0
+            rc_ok, _, drifted_ok = sp.sync_policies(
+                policy_ssot=str(pol),
+                guardrail_ssot=str(grd),
+                agy_rule_path=str(agy_pol),
+                agy_guardrail_path=str(agy_grd),
+                codex_agents_path=str(codex_md),
+                claude_md_path=str(claude_md),
+                extra_md_targets=[str(qwen_md)],
+                check=True,
+            )
+            self.assertEqual(rc_ok, 0)
+            self.assertEqual(drifted_ok, [])
+
+            # Mutating ONLY the guardrail triggers drift immediately!
+            grd.write_text("# Guardrail v2\nUpdated rule.\n", encoding="utf-8")
+            rc_drift, _, drifted2 = sp.sync_policies(
+                policy_ssot=str(pol),
+                guardrail_ssot=str(grd),
+                agy_rule_path=str(agy_pol),
+                agy_guardrail_path=str(agy_grd),
+                codex_agents_path=str(codex_md),
+                claude_md_path=str(claude_md),
+                extra_md_targets=[str(qwen_md)],
+                check=True,
+            )
+            self.assertEqual(rc_drift, 1)
+            self.assertTrue(any("skills-guardrail.md" in d for d in drifted2))
+            self.assertTrue(any("(guardrail)" in d for d in drifted2))
+
+    def test_clients_manifest_and_eval_yamls_valid(self) -> None:
+        manifest = json.loads((REPO_ROOT / "presets" / "clients.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest.get("schema_version"), 1)
+        self.assertEqual(
+            set(manifest["clients"].keys()),
+            {"antigravity", "codex", "claude-code", "qwen-code", "gigacode"},
+        )
+        yamls = list((REPO_ROOT / "examples" / "evals").rglob("*.yaml"))
+        self.assertGreaterEqual(len(yamls), 4)
+        try:
+            import yaml  # type: ignore[import-untyped]
+        except ImportError:
+            yaml = None
+        for yp in yamls:
+            txt = yp.read_text(encoding="utf-8").strip()
+            self.assertTrue(txt and ":" in txt, f"Empty/invalid YAML: {yp}")
+            if yaml is not None:
+                parsed = yaml.safe_load(txt)
+                self.assertIsInstance(parsed, (dict, list), f"YAML did not parse to dict/list: {yp}")
+                self.assertTrue(parsed, f"Empty parsed YAML: {yp}")
+
+    def test_x_bf_transport_header_emitted_across_protocols(self) -> None:
+        mcp = _load_script("bifrost_mcp_hdrs", "scripts/bifrost-mcp-server.py")
+        seen_headers: list[dict[str, str]] = []
+
+        def fake_http(method, url, body=None, headers=None, **kwargs):
+            seen_headers.append(dict(headers or {}))
+            if "/anthropic/" in url:
+                return {"content": [{"type": "text", "text": "ok"}], "stop_reason": "end_turn", "usage": {"input_tokens": 5, "output_tokens": 2}}
+            if "/chat/completions" in url:
+                return {"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 5, "completion_tokens": 2}}
+            return {"output_text": "ok", "status": "completed", "usage": {"input_tokens": 5, "output_tokens": 2}}
+
+        with mock.patch.object(mcp, "_http_json", side_effect=fake_http):
+            mcp._call_anthropic("quanteex-anthropic/claude-opus-5-6", [{"role": "user", "content": "hi"}], None, 1024, None, 30, role_tag="editor")
+            mcp._call_chat("quanteex-chat/qwen4-max", [{"role": "user", "content": "hi"}], None, None, None, None, 30, role_tag="critic")
+            mcp._call_responses("codex-sale/gpt-6.3-astra", "hi", [{"role": "user", "content": "hi"}], None, None, None, None, 30, role_tag="architect")
+        self.assertEqual(len(seen_headers), 3)
+        for h in seen_headers:
+            self.assertEqual(h.get("x-bf-transport"), "inproc")
+            self.assertIn("transport=inproc", h.get("User-Agent", ""))
+
+
+if __name__ == "__main__":
+    unittest.main()

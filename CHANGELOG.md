@@ -2,6 +2,15 @@
 
 All notable changes to `bifrost-agent-kit` are documented in this file.
 
+## [1.10.0] - 2026-12-25
+
+- **Transport provenance (`mcp-stdio` vs `inproc`) & server quorum receipts (`bifrost-mcp-server.py`, `doctor.py`):**
+  - Tagged every upstream request `User-Agent` and `x-bf-transport` header with `transport=mcp-stdio` (enabled strictly inside `main()`) vs `transport=inproc` (exposing direct `SourceFileLoader` module imports bypassing MCP). `bifrost-doctor` and `bifrost_status` now surface `transport=inproc` bypasses directly from `logs.db`.
+  - Minted deterministic server-issued `receipt_id=q_...` on every `compare_models` call (emitted in `[quorum: ...]` and persisted as metadata-only `0600` JSONL in `~/.cache/bifrost/quorum-receipts.jsonl`) so `agent-session-kit` (`askit audit record --council-receipt`) can verify quorum and transport integrity fail-closed.
+- **Cache discipline without one-shot write waste:** added non-blocking `[cache-hint]` when `>=16 KB` prompts are sent to Anthropic or `compare_models` without `cache_prefix` / `thread_id`, guiding callers to separate static packs from incremental diffs instead of blindly paying Anthropic's +25% cache-write penalty on unique diffs.
+- **Dual-SSOT policy + guardrail sync & unified client manifest:** upgraded `sync-ai-policy.py` to sync and `--check` both `ai-providers-policy.md` and `skills-guardrail.md` across Antigravity, Codex, Claude Code, Qwen Code, and GigaCode; refactored `presets/skills/AGENTS-skills-guardrail.md` out of mega-bullets into structured rules; added `presets/clients.json` as the single declarative 5-client manifest.
+- **Optional QA/Auditor recipe & adversarial CI tests:** added `examples/recipes/independent-auditor-and-blind-qa.md` (keeping L4 Blind QA, 6-dim Auditor Charter, and `skip-ledger` cleanly out of core CLI bloat), added `tests/test_anti_gaming_and_provenance.py`, and wired `examples/evals/**/*.yaml` validation into CI.
+
 ## [1.9.2] - 2026-12-24
 
 - **Config-as-data `max_tokens` per role (`roles.json` + `bifrost-mcp-server.py` + `sync-roles.py`):** added optional validated `max_tokens` (`[256, 131072]`) in `roles.json` (Zero Dead JSON), strict explicit `max_tokens` validation, and raised Anthropic defaults to `32768` / `49152` (configurable via `BIFROST_ANTHROPIC_MAX_TOKENS` / `BIFROST_ANTHROPIC_HIGH_MAX_TOKENS`) to eliminate extended-thinking truncations on `effort=medium`.

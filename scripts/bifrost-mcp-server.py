@@ -6,6 +6,8 @@ from __future__ import annotations
 import base64
 from collections import OrderedDict
 import concurrent.futures
+import datetime as _dt
+import hashlib
 import http.client
 import importlib.util
 import json
@@ -141,8 +143,14 @@ CHAT_PROVIDERS = {
 }
 
 SERVER_NAME = "bifrost-models"
-SERVER_VERSION = "1.9.2"
+SERVER_VERSION = "1.10.0"
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
+_TRANSPORT_MODE = "inproc"  # Flipped to "mcp-stdio" ONLY inside main()
+BIFROST_QUORUM_RECEIPTS_PATH = os.path.expanduser(
+    os.environ.get("BIFROST_QUORUM_RECEIPTS_PATH", "~/.cache/bifrost/quorum-receipts.jsonl")
+)
+_RECEIPTS_LOCK = threading.Lock()
+CACHE_HINT_MIN_CHARS = 16000
 MAX_THREADS = 64
 MAX_THREAD_TURNS = 40
 _THREAD_ID_RE = re.compile(r"\A[A-Za-z0-9_.:-]{1,64}\Z")
@@ -567,6 +575,70 @@ def _get_server_instructions() -> str:
 
 _SEND_LOCK = threading.Lock()
 _LOG_LOCK = threading.Lock()
+
+
+def _build_user_agent(role_val: str) -> str:
+    return f"bifrost-mcp/{SERVER_VERSION} role={role_val} transport={_TRANSPORT_MODE}"
+
+
+def _record_quorum_receipt(
+    *,
+    targets: list[str],
+    succeeded: int,
+    total: int,
+    min_quorum: int,
+    quorum_met: bool,
+    status: str,
+    prompt_text: str,
+    receipts_path: str | None = None,
+) -> str:
+    """Mint a server receipt_id and append metadata-only (no prompt/secrets) JSONL record."""
+    ts_utc = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    prompt_sha = hashlib.sha256(prompt_text.encode("utf-8", errors="replace")).hexdigest()[:16]
+    seed = json.dumps(
+        {
+            "ts_ns": time.time_ns(),
+            "targets": targets,
+            "succeeded": succeeded,
+            "total": total,
+            "min_quorum": min_quorum,
+            "quorum_met": quorum_met,
+            "transport": _TRANSPORT_MODE,
+            "prompt_sha": prompt_sha,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    receipt_id = "q_" + hashlib.sha256(seed).hexdigest()[:12]
+    rec = {
+        "receipt_id": receipt_id,
+        "recorded_utc": ts_utc,
+        "server_version": SERVER_VERSION,
+        "transport": _TRANSPORT_MODE,
+        "status": status,
+        "quorum_met": quorum_met,
+        "succeeded": succeeded,
+        "total": total,
+        "min_quorum": min_quorum,
+        "targets": targets,
+        "prompt_sha256_prefix": prompt_sha,
+    }
+    target_path = receipts_path or os.environ.get("BIFROST_QUORUM_RECEIPTS_PATH", BIFROST_QUORUM_RECEIPTS_PATH)
+    target_path = os.path.expanduser(target_path)
+    try:
+        parent = os.path.dirname(target_path)
+        if parent:
+            os.makedirs(parent, mode=0o700, exist_ok=True)
+        line = json.dumps(rec, separators=(",", ":"), ensure_ascii=False) + "\n"
+        with _RECEIPTS_LOCK:
+            fd = os.open(target_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            try:
+                os.write(fd, line.encode("utf-8"))
+            finally:
+                os.close(fd)
+    except OSError as exc:
+        _log(f"Warning: could not persist quorum receipt {receipt_id}: {exc}")
+    return receipt_id
 
 
 def _log(msg: str) -> None:
@@ -1297,14 +1369,19 @@ def _call_anthropic(
 
     url = f"{BIFROST_BASE_URL}/anthropic/v1/messages"
     role_val = role_tag or "direct"
-    ua = f"bifrost-mcp/{SERVER_VERSION} role={role_val}"
+    ua = _build_user_agent(role_val)
     t0 = time.monotonic()
     timing: dict[str, int] = {}
     resp = _http_json(
         "POST",
         url,
         body=payload,
-        headers={"anthropic-version": "2023-06-01", "User-Agent": ua, "x-bf-prom-role": role_val},
+        headers={
+            "anthropic-version": "2023-06-01",
+            "User-Agent": ua,
+            "x-bf-prom-role": role_val,
+            "x-bf-transport": _TRANSPORT_MODE,
+        },
         timeout_s=timeout_s,
         timing=timing,
         idle_timeout_s=idle_timeout_s,
@@ -1384,14 +1461,14 @@ def _call_chat(
 
     url = f"{BIFROST_BASE_URL}/openai/v1/chat/completions"
     role_val = role_tag or "direct"
-    ua = f"bifrost-mcp/{SERVER_VERSION} role={role_val}"
+    ua = _build_user_agent(role_val)
     t0 = time.monotonic()
     timing: dict[str, int] = {}
     resp = _http_json(
         "POST",
         url,
         body=payload,
-        headers={"User-Agent": ua, "x-bf-prom-role": role_val},
+        headers={"User-Agent": ua, "x-bf-prom-role": role_val, "x-bf-transport": _TRANSPORT_MODE},
         timeout_s=timeout_s,
         timing=timing,
         idle_timeout_s=idle_timeout_s,
@@ -1488,14 +1565,14 @@ def _call_responses(
 
     url = f"{BIFROST_BASE_URL}/openai/v1/responses"
     role_val = role_tag or "direct"
-    ua = f"bifrost-mcp/{SERVER_VERSION} role={role_val}"
+    ua = _build_user_agent(role_val)
     t0 = time.monotonic()
     timing: dict[str, int] = {}
     resp = _http_json(
         "POST",
         url,
         body=payload,
-        headers={"User-Agent": ua, "x-bf-prom-role": role_val},
+        headers={"User-Agent": ua, "x-bf-prom-role": role_val, "x-bf-transport": _TRANSPORT_MODE},
         timeout_s=timeout_s,
         timing=timing,
         idle_timeout_s=idle_timeout_s,
@@ -1744,6 +1821,16 @@ def tool_ask_model(args: dict[str, Any]) -> str:
             footer = f"[role={used_role}] {footer}"
         elif matched_role:
             footer = f"{footer} [hint: matches role={matched_role}; pass role='{matched_role}' for auto-fallback & SLO]"
+        if (
+            proto == "anthropic"
+            and not eff_prefix
+            and not thread_id
+            and len(str(args.get("prompt") or "")) >= CACHE_HINT_MIN_CHARS
+        ):
+            footer = (
+                f"{footer} [cache-hint: prompt >=16KB without cache_prefix/thread_id; "
+                "pass static context in cache_prefix + thread_id for multi-round cache reuse]"
+            )
         return f"{text.strip() if text else '(empty response)'}\n\n{footer}"
 
     last_exc: Exception | None = None
@@ -1829,6 +1916,15 @@ def tool_compare_models(args: dict[str, Any]) -> str:
     degraded = bool(failed_labels)
     quorum_met = succeeded >= min_quorum
     status = "COMPLETE" if not degraded else ("DEGRADED" if quorum_met else "INCONCLUSIVE")
+    receipt_id = _record_quorum_receipt(
+        targets=[lbl for lbl, _ in targets],
+        succeeded=succeeded,
+        total=total,
+        min_quorum=min_quorum,
+        quorum_met=quorum_met,
+        status=status,
+        prompt_text=prompt,
+    )
     quorum_parts = [
         f"status={status}",
         f"quorum_met={'true' if quorum_met else 'false'}",
@@ -1839,7 +1935,13 @@ def tool_compare_models(args: dict[str, Any]) -> str:
     if failed_labels:
         safe_failed = [re.sub(r"[\s,\[\]]+", "_", lbl) for lbl in failed_labels]
         quorum_parts.append(f"failed={','.join(safe_failed)}")
+    quorum_parts.extend([f"receipt_id={receipt_id}", f"transport={_TRANSPORT_MODE}"])
     header = f"[quorum: {' '.join(quorum_parts)}]"
+    if len(prompt) >= CACHE_HINT_MIN_CHARS and not shared["cache_prefix"] and not shared["thread_id"]:
+        header += (
+            "\n[cache-hint: prompt >=16KB without cache_prefix/thread_id; "
+            "split static grounding pack into cache_prefix for multi-round cache reuse]"
+        )
     body = "\n\n---\n\n".join(f"## {label}\n\n{results[i][1]}" for i, (label, _) in enumerate(targets))
     return f"{header}\n\n{body}"
 
@@ -1976,8 +2078,11 @@ def tool_bifrost_status(args: dict[str, Any]) -> str:
         by_role: dict[str, list[tuple]] = {}
         role_split: dict[str, list[int]] = {}
         tool_counts: dict[str, int] = {}
+        inproc_calls = 0
         for rr in rrows or []:
             prov, mod, ua = rr[0], rr[1], rr[2]
+            if "transport=inproc" in str(ua or ""):
+                inproc_calls += 1
             slug = f"{prov}/{mod}"
             m = _ROLE_UA_RE.search(str(ua or ""))
             if m:
@@ -2014,6 +2119,10 @@ def tool_bifrost_status(args: dict[str, Any]) -> str:
                     f"  Hint: role=direct accounts for {direct_cnt}/{tot_role_calls} ({direct_cnt * 100 // tot_role_calls}%) "
                     "of role traffic — pass role= instead of explicit model= for automatic fallback_models and role SLO telemetry."
                 )
+        if inproc_calls > 0:
+            lines.append(
+                f"  Warning: {inproc_calls} call(s) used transport=inproc (direct Python import bypassing MCP stdio)."
+            )
 
         if _HEALTH_MOD is not None and os.path.isfile(BIFROST_HEALTH_PATH):
             try:
@@ -2095,6 +2204,8 @@ def _log_future_error(fut: concurrent.futures.Future[None]) -> None:
 
 
 def main() -> int:
+    global _TRANSPORT_MODE
+    _TRANSPORT_MODE = "mcp-stdio"
     with concurrent.futures.ThreadPoolExecutor(max_workers=MAX_CONCURRENT_REQUESTS) as pool:
         for line in sys.stdin:
             raw = line.strip()

@@ -1717,7 +1717,7 @@ class TestMegaSessionTimeoutsAndQuorum(unittest.TestCase):
         # 1) All succeed -> COMPLETE, quorum_met=true
         with mock.patch.object(mcp_server, "tool_ask_model", side_effect=["ok A", "ok B"]):
             out_ok = mcp_server.tool_compare_models({"roles": ["architect", "critic"], "prompt": "review"})
-        self.assertTrue(out_ok.startswith("[quorum: status=COMPLETE quorum_met=true succeeded=2/2 min_quorum=2 degraded=false]"))
+        self.assertTrue(out_ok.startswith("[quorum: status=COMPLETE quorum_met=true succeeded=2/2 min_quorum=2 degraded=false receipt_id=q_"))
 
         # 2) One fails with default min_quorum=2 -> INCONCLUSIVE, quorum_met=false
         def one_fails(args):
@@ -1729,7 +1729,7 @@ class TestMegaSessionTimeoutsAndQuorum(unittest.TestCase):
             out_fail = mcp_server.tool_compare_models({"roles": ["architect", "critic"], "prompt": "review"})
         self.assertTrue(
             out_fail.startswith(
-                "[quorum: status=INCONCLUSIVE quorum_met=false succeeded=1/2 min_quorum=2 degraded=true failed=role:critic]"
+                "[quorum: status=INCONCLUSIVE quorum_met=false succeeded=1/2 min_quorum=2 degraded=true failed=role:critic receipt_id=q_"
             )
         )
 
@@ -1740,7 +1740,7 @@ class TestMegaSessionTimeoutsAndQuorum(unittest.TestCase):
             )
         self.assertTrue(
             out_deg.startswith(
-                "[quorum: status=DEGRADED quorum_met=true succeeded=2/3 min_quorum=2 degraded=true failed=role:critic]"
+                "[quorum: status=DEGRADED quorum_met=true succeeded=2/3 min_quorum=2 degraded=true failed=role:critic receipt_id=q_"
             )
         )
 

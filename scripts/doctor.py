@@ -93,8 +93,10 @@ def evaluate_slo_window(
 ) -> dict[str, Any]:
     """Compute read-only SLO metrics from logs.db over the trailing `hours` window."""
     with sqlite3.connect(f"file:{logs_db}?mode=ro", uri=True, timeout=5.0) as conn:
+        cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(logs)").fetchall()}
+        ua_expr = "user_agent" if "user_agent" in cols else "''"
         rows = conn.execute(
-            "SELECT provider, model, status, stop_reason, latency, prompt_tokens, cached_read_tokens, cost "
+            f"SELECT provider, model, status, stop_reason, latency, prompt_tokens, cached_read_tokens, cost, {ua_expr} "
             "FROM logs WHERE model != '' AND timestamp >= datetime('now', ?)",
             (f"-{max(1, int(hours))} hours",),
         ).fetchall()
@@ -103,9 +105,12 @@ def evaluate_slo_window(
     total_cancelled = 0
     cancelled_ms = 0.0
     cancelled_cost = 0.0
+    inproc_calls = 0
     for r in rows:
         slug = f"{r[0]}/{r[1]}" if r[0] else str(r[1])
         by_slug.setdefault(slug, []).append(r)
+        if "transport=inproc" in str(r[8] or ""):
+            inproc_calls += 1
         if str(r[2] or "").lower() == "cancelled":
             total_cancelled += 1
             cancelled_ms += float(r[4] or 0.0)
@@ -163,12 +168,18 @@ def evaluate_slo_window(
             if reasons:
                 breaches.append(f"{slug}: " + ", ".join(reasons))
 
+    if inproc_calls > 0:
+        breaches.append(
+            f"transport=inproc: {inproc_calls} call(s) bypassed MCP stdio via direct Python module import"
+        )
+
     return {
         "hours": hours,
         "total_calls": len(rows),
         "total_cancelled": total_cancelled,
         "cancelled_req_minutes": cancelled_ms / 60000.0,
         "cancelled_cost": cancelled_cost,
+        "inproc_calls": inproc_calls,
         "breaches": breaches,
         "models": model_rows,
     }
