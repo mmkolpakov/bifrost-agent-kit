@@ -17,6 +17,7 @@ These files document concrete routing topologies for specific OpenAI/Anthropic-c
 - `codex-sale.example.json` — 2-way split (OpenAI Responses + Anthropic Messages with prompt caching).
 - `quanteex.example.json` — 3-way split (OpenAI Responses + OpenAI Chat Completions with `responses: false` + Anthropic Messages with prompt caching + CEL redirect for `claude-*`).
 - `jetapi.example.json` — 2-way split (OpenAI Responses/Chat + Anthropic Messages with prompt caching + CEL redirect for `claude-*`).
+- `byesu.example.json` — 3-way split on one `Default (auto)` key with explicit per-adapter `models` allowlists (no `*`) to pin single-group models, avoid broken placeholder ratios, and route `claude-*` to Anthropic Messages with prompt caching.
 
 ## Disclaimer
 

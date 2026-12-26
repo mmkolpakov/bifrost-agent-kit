@@ -1,0 +1,112 @@
+{
+  "env_file_example": "~/.config/bifrost/providers.d/byesu.env -> export BYESU_API_KEY=\"REPLACE_ME\"",
+  "notes": "Three-way protocol split using one Default (auto) key with explicit per-adapter model allowlists (no wildcard '*'). Global base_url is https://byesu.com (or https://ru.byesu.com for direct RF routing). Avoid Strict Economy Cap (<0.20x) because it excludes Claude Max (0.2x), and exclude multi-group/placeholder-priced models (claude-opus-5-5, deepseek-v4.1-flash-1214, claude-fable-5-2, kimi-k3.1-pro, glm-5.3) from allowlists.",
+  "providers": {
+    "byesu": {
+      "keys": [
+        {
+          "name": "byesu-key",
+          "value": "env.BYESU_API_KEY",
+          "models": ["gpt-6.3-astra"],
+          "weight": 1
+        }
+      ],
+      "network_config": {
+        "base_url": "https://ru.byesu.com",
+        "default_request_timeout_in_seconds": 300,
+        "max_retries": 1,
+        "retry_backoff_initial": 500,
+        "retry_backoff_max": 4000
+      },
+      "custom_provider_config": {
+        "base_provider_type": "openai",
+        "allowed_requests": {
+          "list_models": true,
+          "chat_completion": true,
+          "chat_completion_stream": true,
+          "responses": true,
+          "responses_stream": true
+        }
+      }
+    },
+    "byesu-chat": {
+      "keys": [
+        {
+          "name": "byesu-chat-key",
+          "value": "env.BYESU_API_KEY",
+          "models": [
+            "grok-4.7",
+            "gemini-4-carbon",
+            "qwen4-max",
+            "minimax-m4"
+          ],
+          "weight": 1
+        }
+      ],
+      "network_config": {
+        "base_url": "https://ru.byesu.com",
+        "default_request_timeout_in_seconds": 300,
+        "max_retries": 1,
+        "retry_backoff_initial": 500,
+        "retry_backoff_max": 4000
+      },
+      "custom_provider_config": {
+        "base_provider_type": "openai",
+        "allowed_requests": {
+          "list_models": true,
+          "chat_completion": true,
+          "chat_completion_stream": true,
+          "responses": false,
+          "responses_stream": false
+        }
+      }
+    },
+    "byesu-anthropic": {
+      "keys": [
+        {
+          "name": "byesu-anthropic-key",
+          "value": "env.BYESU_API_KEY",
+          "models": [
+            "claude-opus-5-6",
+            "claude-sonnet-5-6"
+          ],
+          "weight": 1
+        }
+      ],
+      "network_config": {
+        "base_url": "https://ru.byesu.com",
+        "default_request_timeout_in_seconds": 300,
+        "max_retries": 1,
+        "retry_backoff_initial": 500,
+        "retry_backoff_max": 4000
+      },
+      "prompt_cache": {
+        "cache_control_injection_points": [
+          { "location": "message", "role": "system" },
+          { "location": "message", "index": -1 }
+        ]
+      },
+      "custom_provider_config": {
+        "base_provider_type": "anthropic",
+        "allowed_requests": {
+          "list_models": true,
+          "chat_completion": true,
+          "chat_completion_stream": true,
+          "responses": true,
+          "responses_stream": true
+        }
+      }
+    }
+  },
+  "routing_rules": [
+    {
+      "id": "route-byesu-claude-to-anthropic",
+      "name": "Route Byesu Claude models to byesu-anthropic",
+      "enabled": true,
+      "scope": "global",
+      "priority": 12,
+      "cel_expression": "(provider == 'byesu' || provider == 'byesu-chat') && model.startsWith('claude-')",
+      "targets": [{ "provider": "byesu-anthropic", "weight": 1 }]
+    }
+  ]
+}
