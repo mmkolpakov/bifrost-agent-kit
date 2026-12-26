@@ -178,7 +178,7 @@ CHAT_PROVIDERS = {
 }
 
 SERVER_NAME = "bifrost-models"
-SERVER_VERSION = "2.0.0"
+SERVER_VERSION = "2.1.0"
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
 _TRANSPORT_MODE = "inproc"  # Flipped to "mcp-stdio" ONLY inside main()
 _SCRIPT_PATH = os.path.abspath(__file__)
@@ -188,7 +188,11 @@ _ON_DISK_VER_TTL_S = 30.0
 BIFROST_QUORUM_RECEIPTS_PATH = os.path.expanduser(
     os.environ.get("BIFROST_QUORUM_RECEIPTS_PATH", "~/.cache/bifrost/quorum-receipts.jsonl")
 )
+BIFROST_LOGS_DB_PATH = os.path.expanduser(
+    os.environ.get("BIFROST_LOGS_DB_PATH", os.path.join(BIFROST_DIR, "logs.db"))
+)
 _RECEIPTS_LOCK = threading.Lock()
+_EVENT_LOG_LOCK = threading.Lock()
 CACHE_HINT_MIN_CHARS = 16000
 ANTHROPIC_AUTO_CACHE_SYSTEM_CHARS = 4096
 MAX_CACHE_PREFIX_FILES = 16
@@ -246,6 +250,129 @@ class BifrostUpstreamError(RuntimeError):
 
 class StreamDeadlineError(TimeoutError):
     """Wall-clock deadline expired after upstream accepted the stream (prefill/thinking started)."""
+
+
+class BudgetExceededError(RuntimeError):
+    """Hard 100% spend cap hit (Paperclip hard-pause semantics; never cascades fallback)."""
+
+
+def _emit_mcp_event(event: str, **fields: Any) -> None:
+    path = os.environ.get("BIFROST_MCP_EVENT_LOG", "").strip()
+    if not path:
+        return
+    rec = {
+        "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "event": event,
+        **fields,
+    }
+    try:
+        expanded = os.path.expanduser(path)
+        parent = os.path.dirname(os.path.abspath(expanded))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with _EVENT_LOG_LOCK:
+            with open(expanded, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            try:
+                os.chmod(expanded, 0o600)
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
+def _query_rolling_24h_spend(logs_db_path: str | None = None) -> float | None:
+    db_path = os.path.expanduser(logs_db_path or os.environ.get("BIFROST_LOGS_DB_PATH") or BIFROST_LOGS_DB_PATH)
+    if not os.path.isfile(db_path):
+        return None
+    con = None
+    try:
+        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
+        row = con.execute(
+            "SELECT COALESCE(SUM(COALESCE(cost, 0.0)), 0.0) FROM logs "
+            "WHERE datetime(substr(replace(timestamp, 'T', ' '), 1, 19)) >= datetime('now', '-1 day')"
+        ).fetchone()
+        return float(row[0]) if row and row[0] is not None else 0.0
+    finally:
+        if con is not None:
+            try:
+                con.close()
+            except sqlite3.Error:
+                pass
+
+
+def _check_daily_budget_guard(role: str | None, model: str) -> None:
+    raw = os.environ.get("BIFROST_MCP_DAILY_BUDGET_USD", "").strip()
+    if not raw:
+        return
+    try:
+        cap = float(raw)
+    except ValueError:
+        return
+    if cap <= 0.0:
+        return
+    try:
+        spent = _query_rolling_24h_spend()
+    except sqlite3.Error as exc:
+        # Fail-closed when a daily budget cap is explicitly configured
+        _emit_mcp_event("budget_error", role=role, model=model, error=str(exc))
+        raise BudgetExceededError(
+            f"[budget-paused] Failed to read rolling 24h spend from logs.db ({exc}); "
+            "failing closed because BIFROST_MCP_DAILY_BUDGET_USD is active."
+        ) from exc
+    if spent is not None and spent >= cap:
+        _emit_mcp_event("budget_paused", role=role, model=model, spent_usd=round(spent, 4), cap_usd=cap)
+        raise BudgetExceededError(
+            f"[budget-paused] Rolling 24h spend ${spent:.4f} >= cap ${cap:.2f} "
+            f"(BIFROST_MCP_DAILY_BUDGET_USD); hard-pausing call to prevent runaway overnight spend."
+        )
+
+
+def _safe_int_env(name: str, default: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        return default
+
+
+def _mask_prior_observations(
+    prior_history: list[dict[str, str]],
+    *,
+    enabled: bool | None = None,
+    keep_turns: int | None = None,
+    min_chars: int | None = None,
+) -> list[dict[str, str]]:
+    """JetBrains Observation Masking (arXiv:2508.21433) for older bulky user turns in stateful threads.
+
+    Preserves static `cache_prefix` and `system` byte-identically while replacing older
+    bulky user observations outside the trailing `keep_turns` window with deterministic placeholders.
+    """
+    if enabled is None:
+        enabled = os.environ.get("BIFROST_MCP_OBSERVATION_MASKING", "").strip().lower() in ("1", "true", "yes")
+    if not enabled or not prior_history:
+        return prior_history
+    kt = keep_turns if keep_turns is not None else _safe_int_env("BIFROST_MCP_MASK_KEEP_TURNS", 3)
+    mc = min_chars if min_chars is not None else _safe_int_env("BIFROST_MCP_MASK_MIN_CHARS", 1200)
+    user_indices = [idx for idx, m in enumerate(prior_history) if m.get("role") == "user"]
+    if len(user_indices) <= max(0, kt):
+        return prior_history
+    maskable = set(user_indices[: len(user_indices) - max(0, kt)])
+    masked: list[dict[str, str]] = []
+    for idx, msg in enumerate(prior_history):
+        if idx in maskable:
+            txt = str(msg.get("content") or "")
+            if len(txt) >= max(1, mc):
+                digest = hashlib.sha256(txt.encode("utf-8", errors="replace")).hexdigest()[:12]
+                masked.append({
+                    "role": "user",
+                    "content": f"[masked observation: {len(txt)} chars, sha256={digest}, msg_idx={idx}]",
+                })
+                continue
+        masked.append(msg)
+    return masked
 
 
 class _CallResult(tuple):
@@ -2167,7 +2294,7 @@ def _find_matching_role(model: str, roles_path: str | None = None) -> str | None
 
 
 def _is_transient_fallback_error(exc: Exception) -> bool:
-    if isinstance(exc, StreamDeadlineError):
+    if isinstance(exc, (StreamDeadlineError, BudgetExceededError)):
         return False
     if isinstance(exc, (TimeoutError, socket.timeout)):
         return True
@@ -2214,6 +2341,7 @@ def tool_ask_model(args: dict[str, Any]) -> str:
     raw_candidates = [primary_model] + _resolve_role_fallbacks(used_role, primary_model)
     pinned_primary = bool(thread_id and not reset_thread and _has_thread_history(thread_id, primary_model))
     candidates = _order_candidates_for_call(raw_candidates, pinned_primary=pinned_primary)
+    _check_daily_budget_guard(used_role, primary_model)
 
     def _run_candidate(cand_model: str) -> str:
         proto = _provider_protocol(cand_model)
@@ -2221,8 +2349,9 @@ def tool_ask_model(args: dict[str, Any]) -> str:
             eff_system, eff_prefix, prior_history = _thread_prepare(
                 thread_id, cand_model, system, cache_prefix, reset=reset_thread
             )
-            msgs = prior_history + new_msgs
-            prompt_arg = None if prior_history else args.get("prompt")
+            eff_prior = _mask_prior_observations(prior_history)
+            msgs = eff_prior + new_msgs
+            prompt_arg = None if eff_prior else args.get("prompt")
         else:
             eff_system, eff_prefix = system, cache_prefix
             msgs = new_msgs
@@ -2290,10 +2419,22 @@ def tool_ask_model(args: dict[str, Any]) -> str:
             else:
                 out = _run_candidate(cand_model)
             _record_model_outcome(cand_model, ok=True)
+            _emit_mcp_event(
+                "fallback_ok" if cand_model != primary_model else "call_ok",
+                role=used_role,
+                model=cand_model,
+                primary=primary_model,
+            )
             return out
         except Exception as exc:
             last_exc = exc
             _record_model_outcome(cand_model, ok=False, exc=exc)
+            _emit_mcp_event(
+                "deadline_timeout" if isinstance(exc, StreamDeadlineError) else "call_error",
+                role=used_role,
+                model=cand_model,
+                error_type=type(exc).__name__,
+            )
             if idx + 1 < len(candidates) and _is_transient_fallback_error(exc):
                 _log(f"Transient error on {cand_model} ({exc}); falling back to {candidates[idx + 1]}")
                 continue

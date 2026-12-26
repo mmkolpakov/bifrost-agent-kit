@@ -1478,6 +1478,77 @@ class TestMegaSessionTimeoutsAndQuorum(unittest.TestCase):
                     mcp_server.tool_ask_model({"role": "editor", "prompt": "huge prompt"})
             self.assertEqual(seen, ["gw1-anthropic/claude-opus-5-6"])
 
+    def test_hard_budget_pause_observation_masking_and_event_log(self) -> None:
+        import sqlite3
+
+        # 1) Observation masking preserves recent turns & short messages, masks old bulky user observations
+        big_old = "LOG LINE " * 250  # 2250 chars
+        big_recent = "RECENT LOG " * 250
+        history = [
+            {"role": "user", "content": big_old},
+            {"role": "assistant", "content": "ack 1"},
+            {"role": "user", "content": "short old msg"},
+            {"role": "assistant", "content": "ack 2"},
+            {"role": "user", "content": big_recent},
+            {"role": "assistant", "content": "ack 3"},
+        ]
+        masked = mcp_server._mask_prior_observations(history, enabled=True, keep_turns=1, min_chars=1200)
+        self.assertTrue(masked[0]["content"].startswith("[masked observation: "))
+        self.assertEqual(masked[2]["content"], "short old msg")
+        self.assertEqual(masked[4]["content"], big_recent)
+        # Disabled -> untouched; malformed env vars never crash
+        self.assertEqual(mcp_server._mask_prior_observations(history, enabled=False), history)
+        with mock.patch.dict(os.environ, {"BIFROST_MCP_OBSERVATION_MASKING": "1", "BIFROST_MCP_MASK_KEEP_TURNS": "abc", "BIFROST_MCP_MASK_MIN_CHARS": "nope"}):
+            self.assertEqual(len(mcp_server._mask_prior_observations(history)), len(history))
+
+        # 2) Hard 100% budget pause handles ISO-8601 timestamps, blocks call before HTTP, and fails closed on corrupt DB
+        with tempfile.TemporaryDirectory() as tmp:
+            db_p = Path(tmp) / "logs.db"
+            ev_p = Path(tmp) / "events.jsonl"
+            con = sqlite3.connect(str(db_p))
+            con.execute("CREATE TABLE logs (timestamp TEXT, model TEXT, cost REAL)")
+            now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            con.execute("INSERT INTO logs VALUES (?, ?, ?)", (now_iso, None, 5.25))
+            con.commit()
+            con.close()
+
+            http_called = False
+
+            def boom(*_a, **_kw):
+                nonlocal http_called
+                http_called = True
+                return {}
+
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {
+                        "BIFROST_LOGS_DB_PATH": str(db_p),
+                        "BIFROST_MCP_DAILY_BUDGET_USD": "5.0",
+                        "BIFROST_MCP_EVENT_LOG": str(ev_p),
+                    },
+                    clear=False,
+                ),
+                mock.patch.object(mcp_server, "_http_json", side_effect=boom),
+            ):
+                with self.assertRaises(mcp_server.BudgetExceededError):
+                    mcp_server.tool_ask_model({"model": "gw-anthropic/claude-opus-5-6", "prompt": "hi"})
+            self.assertFalse(http_called)
+            self.assertFalse(mcp_server._is_transient_fallback_error(mcp_server.BudgetExceededError("cap")))
+            ev_lines = [json.loads(l) for l in ev_p.read_text(encoding="utf-8").splitlines() if l.strip()]
+            self.assertEqual(ev_lines[-1]["event"], "budget_paused")
+
+            # Corrupt DB must fail CLOSED (BudgetExceededError), never fail open
+            bad_db = Path(tmp) / "corrupt.db"
+            bad_db.write_bytes(b"not a sqlite file")
+            with mock.patch.dict(
+                os.environ,
+                {"BIFROST_LOGS_DB_PATH": str(bad_db), "BIFROST_MCP_DAILY_BUDGET_USD": "5.0"},
+                clear=False,
+            ):
+                with self.assertRaises(mcp_server.BudgetExceededError):
+                    mcp_server.tool_ask_model({"model": "gw-anthropic/claude-opus-5-6", "prompt": "hi"})
+
 
 if __name__ == "__main__":
     unittest.main()

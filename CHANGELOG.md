@@ -2,6 +2,15 @@
 
 All notable changes to `bifrost-agent-kit` are documented in this file.
 
+## [2.1.0] - 2026-12-26
+
+- **Sleep-safe MCP cost & context guards (`scripts/bifrost-mcp-server.py`):**
+  - Added `StreamDeadlineError` so post-prefill wall-clock timeouts (after SSE `message_start`/`thinking_delta`) do not cascade-retry across fallback providers and burn duplicate cold `Cache Write` charges.
+  - Added `BudgetExceededError` hard 100% rolling-24h budget pause (`BIFROST_MCP_DAILY_BUDGET_USD` queried read-only against local `logs.db`; never triggers fallback).
+  - Added opt-in JetBrains Observation Masking (`BIFROST_MCP_OBSERVATION_MASKING=1`, `BIFROST_MCP_MASK_KEEP_TURNS`, `BIFROST_MCP_MASK_MIN_CHARS`) for older bulky user observations in stateful `thread_id` sessions while preserving `cache_prefix` and `system` byte-identically.
+  - Added opt-in append-only JSONL event log (`BIFROST_MCP_EVENT_LOG`).
+- **Byesu single-key allowlist example (`examples/providers/byesu.example.json`):** added verified 3-way protocol split template (`byesu`, `byesu-chat`, `byesu-anthropic`) with explicit per-adapter model allowlists and CEL redirect.
+
 ## [2.0.0] - 2026-12-26
 
 - **Breaking — anti-NIH trim (−2,200+ LOC of commodity wrappers):** removed duplicated client wiring, custom benchmark, and skill-sync engines so `bifrost-agent-kit` stays laser-focused on the local gateway, OAuth loopback broker, model-council MCP, Codex catalog/roles sync, and diagnostics:

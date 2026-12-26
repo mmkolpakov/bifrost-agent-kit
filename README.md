@@ -23,6 +23,7 @@ Does:
 - Runs Bifrost on `127.0.0.1:8088` via `systemd --user` with SQLite logs, daily budgets, and loopback `NO_PROXY` wrappers.
 - Separates upstream protocols cleanly (OpenAI Responses, OpenAI Chat Completions, Anthropic Messages with `cache_control` prompt caching, and local servers).
 - Bridges all Bifrost-routed models into any MCP client over stdio (`bifrost-mcp-server`) with SSE streaming, stateful `thread_id`, `cache_prefix`, image attachments, and optional role-based routing.
+- Supports fail-closed rolling-24h budget pauses (`BIFROST_MCP_DAILY_BUDGET_USD`), opt-in observation masking (`BIFROST_MCP_OBSERVATION_MASKING=1`, preserving `cache_prefix` and `system`), and optional JSONL event logs (`BIFROST_MCP_EVENT_LOG`).
 - Probes live model availability, streaming+tools, and reasoning effort on demand (`bifrost-probe-models`) and tracks degraded models in a local cooldown cache.
 - Syncs one short provider policy file across installed agents (`sync-ai-policy`).
 
