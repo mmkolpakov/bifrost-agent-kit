@@ -1401,6 +1401,83 @@ class TestMegaSessionTimeoutsAndQuorum(unittest.TestCase):
         with self.assertRaises(ValueError):
             mcp_server.tool_ask_model({"model": "gw/a", "prompt": "hi", "max_tokens": 128})
 
+    def test_post_prefill_stream_deadline_skips_cascade_fallback(self) -> None:
+        self.assertTrue(issubclass(mcp_server.StreamDeadlineError, TimeoutError))
+        self.assertFalse(mcp_server._is_transient_fallback_error(mcp_server.StreamDeadlineError("post-prefill")))
+        self.assertTrue(mcp_server._is_transient_fallback_error(TimeoutError("pre-stream")))
+
+        # 1) Stream accepted (message_start + thinking_delta), then hits wall-clock deadline -> StreamDeadlineError
+        class _FakeAcceptedDeadlineResp:
+            headers = {"Content-Type": "text/event-stream"}
+
+            def __init__(self) -> None:
+                self._lines = [
+                    b"event: message_start\n",
+                    b'data: {"type":"message_start","message":{"usage":{"input_tokens":50000,"cache_creation_input_tokens":44000,"output_tokens":1}}}\n',
+                    b"\n",
+                    b"event: content_block_delta\n",
+                    b'data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"working..."}}\n',
+                    b"\n",
+                ]
+
+            def readline(self) -> bytes:
+                if self._lines:
+                    return self._lines.pop(0)
+                raise TimeoutError("deadline reached")
+
+        with self.assertRaises(mcp_server.StreamDeadlineError):
+            mcp_server._read_streaming_response(
+                _FakeAcceptedDeadlineResp(),
+                "http://127.0.0.1:8088/anthropic/v1/messages",
+                deadline=time.monotonic() + 0.02,
+                idle_timeout_s=0,
+            )
+
+        # 2) Pre-stream timeout (zero SSE events before deadline) -> plain TimeoutError (still fallbackable)
+        class _FakeEmptyDeadlineResp:
+            headers = {"Content-Type": "text/event-stream"}
+
+            def readline(self) -> bytes:
+                raise TimeoutError("no response")
+
+        with self.assertRaises(TimeoutError) as cm_empty:
+            mcp_server._read_streaming_response(
+                _FakeEmptyDeadlineResp(),
+                "http://127.0.0.1:8088/anthropic/v1/messages",
+                deadline=time.monotonic() + 0.02,
+                idle_timeout_s=0,
+            )
+        self.assertNotIsInstance(cm_empty.exception, mcp_server.StreamDeadlineError)
+
+        # 3) End-to-end tool_ask_model: StreamDeadlineError must NOT cascade-retry backup provider
+        with tempfile.TemporaryDirectory() as tmp:
+            rp = Path(tmp) / "roles.json"
+            rp.write_text(
+                json.dumps({
+                    "schema_version": 1,
+                    "roles": {
+                        "editor": {
+                            "model": "gw1-anthropic/claude-opus-5-6",
+                            "fallback_models": ["gw2-anthropic/claude-opus-5-6"],
+                        }
+                    },
+                }),
+                encoding="utf-8",
+            )
+            seen: list[str] = []
+
+            def fake_http(_method, _url, body=None, **_kw):
+                seen.append(str((body or {}).get("model", "")))
+                raise mcp_server.StreamDeadlineError("post-prefill deadline")
+
+            with (
+                mock.patch.object(mcp_server, "BIFROST_ROLES_PATH", str(rp)),
+                mock.patch.object(mcp_server, "_http_json", side_effect=fake_http),
+            ):
+                with self.assertRaises(mcp_server.StreamDeadlineError):
+                    mcp_server.tool_ask_model({"role": "editor", "prompt": "huge prompt"})
+            self.assertEqual(seen, ["gw1-anthropic/claude-opus-5-6"])
+
 
 if __name__ == "__main__":
     unittest.main()

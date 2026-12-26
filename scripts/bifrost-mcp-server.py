@@ -244,6 +244,10 @@ class BifrostUpstreamError(RuntimeError):
         )
 
 
+class StreamDeadlineError(TimeoutError):
+    """Wall-clock deadline expired after upstream accepted the stream (prefill/thinking started)."""
+
+
 class _CallResult(tuple):
     """2-tuple `(display_text, footer)` carrying structured `visible_text` and `truncated` bool."""
 
@@ -1062,11 +1066,24 @@ def _stream_protocol(url: str) -> str:
     return "responses"
 
 
-def _stream_timeout_result(protocol: str, state: dict[str, Any]) -> dict[str, Any]:
+def _stream_timeout_result(
+    protocol: str,
+    state: dict[str, Any],
+    *,
+    accepted_stream: bool = False,
+) -> dict[str, Any]:
+    def _raise_timeout() -> None:
+        if accepted_stream:
+            raise StreamDeadlineError(
+                "Timed out at deadline after upstream accepted stream (prefill/thinking in progress); "
+                "skipping blind fallback to avoid duplicate prefill/cache-write billing."
+            )
+        raise TimeoutError("Timed out while waiting for streamed response")
+
     if protocol == "anthropic":
         visible = _extract_text_blocks(state.get("content"))
         if not visible:
-            raise TimeoutError("Timed out while waiting for streamed response")
+            _raise_timeout()
         out = dict(state)
         out["stop_reason"] = "max_tokens"
         return out
@@ -1075,14 +1092,14 @@ def _stream_timeout_result(protocol: str, state: dict[str, Any]) -> dict[str, An
         first = _as_dict(choices[0]) if isinstance(choices, list) and choices else {}
         visible = _extract_text_blocks(_as_dict(first.get("message")).get("content"))
         if not visible:
-            raise TimeoutError("Timed out while waiting for streamed response")
+            _raise_timeout()
         out = {"choices": [{"message": {"content": visible}, "finish_reason": "length"}]}
         if state.get("usage"):
             out["usage"] = state["usage"]
         return out
     visible = str(state.get("output_text") or "")
     if not visible:
-        raise TimeoutError("Timed out while waiting for streamed response")
+        _raise_timeout()
     out = dict(state)
     out["status"] = "incomplete"
     out["incomplete_details"] = {"reason": "timeout"}
@@ -1202,14 +1219,23 @@ def _read_streaming_response(
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             _flush_sse_event(event_name, data_lines, events)
-            return _stream_timeout_result(protocol, _assemble_sse(protocol, events))
+            return _stream_timeout_result(
+                protocol,
+                _assemble_sse(protocol, events),
+                accepted_stream=bool(detected and events),
+            )
         sock_timeout = min(idle_timeout_s, remaining) if idle_timeout_s > 0 else remaining
         _set_response_socket_timeout(resp, sock_timeout)
         try:
             line = resp.readline()
         except (socket.timeout, TimeoutError):
             _flush_sse_event(event_name, data_lines, events)
-            return _stream_timeout_result(protocol, _assemble_sse(protocol, events))
+            at_deadline = (deadline - time.monotonic()) <= 0.05
+            return _stream_timeout_result(
+                protocol,
+                _assemble_sse(protocol, events),
+                accepted_stream=bool(detected and events and at_deadline),
+            )
         if not line:
             _flush_sse_event(event_name, data_lines, events)
             break
@@ -2141,6 +2167,8 @@ def _find_matching_role(model: str, roles_path: str | None = None) -> str | None
 
 
 def _is_transient_fallback_error(exc: Exception) -> bool:
+    if isinstance(exc, StreamDeadlineError):
+        return False
     if isinstance(exc, (TimeoutError, socket.timeout)):
         return True
     if isinstance(exc, BifrostUpstreamError):
