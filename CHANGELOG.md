@@ -2,6 +2,10 @@
 
 All notable changes to `bifrost-agent-kit` are documented in this file.
 
+## [2.1.1] - 2026-12-26
+
+- **Bifrost spend-delta worker wrapper (`examples/recipes/sleep-loop-worker.sh`):** added a thin, zero-coupling POSIX/Python wrapper that snapshots read-only `SUM(cost)` from `BIFROST_LOGS_DB` before and after any CLI worker invocation (e.g. `codex exec`), writes the exact USD delta atomically to `$TASK_SPEND_FILE` (or `$ASKIT_TASK_SPEND_FILE`), and preserves the worker's exact exit code.
+
 ## [2.1.0] - 2026-12-26
 
 - **Sleep-safe MCP cost & context guards (`scripts/bifrost-mcp-server.py`):**

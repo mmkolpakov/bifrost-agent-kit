@@ -1,6 +1,6 @@
 [project]
 name = "bifrost-agent-kit"
-version = "2.1.0"
+version = "2.1.1"
 description = "Unofficial companion setup for running coding agents (Codex, Claude Code, Qwen Code, and MCP clients) through one local Bifrost gateway on Linux."
 readme = "README.md"
 license = { text = "Apache-2.0" }

@@ -84,7 +84,7 @@ Merge the per-client snippets directly, or use an OSS cross-agent setup tool suc
 |---|---|
 | `bifrost/` | Gateway config template and `NO_PROXY` launcher script |
 | `presets/` | Vendor-neutral protocol templates, domain MCP presets (`presets/mcp/`), and review guardrail preset |
-| `examples/` | Generic and named provider templates, replaceable gateway configs (`examples/gateways/`), workstation policy profile, starter policy, `roles.json`, Promptfoo evals, and MCP recipes |
+| `examples/` | Generic and named provider templates, replaceable gateway configs (`examples/gateways/`), workstation policy profile, starter policy, `roles.json`, Promptfoo evals, and MCP/sleep-loop recipes (`examples/recipes/sleep-loop-worker.sh`) |
 | `skills/` | Portable `agentskills.io` skill (`skills/model-council/SKILL.md`) for multi-family council & prompt-cache discipline |
 | `clients/` | Per-client configuration snippets and wrappers (`codex`, `claude-code`, `qwen-code`, `antigravity`) |
 | `scripts/` | Stdlib Python tools (`bifrost-mcp-server`, `bifrost-mcp-http`, `oauth-token-broker`, `probe-models`, `sync-codex-catalog`, `sync-roles`, `sync-ai-policy`, `doctor`) |

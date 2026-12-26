@@ -1549,6 +1549,73 @@ class TestMegaSessionTimeoutsAndQuorum(unittest.TestCase):
                 with self.assertRaises(mcp_server.BudgetExceededError):
                     mcp_server.tool_ask_model({"model": "gw-anthropic/claude-opus-5-6", "prompt": "hi"})
 
+    def test_sleep_loop_worker_wrapper_spend_delta_and_exit_code(self) -> None:
+        import sqlite3
+        import subprocess
+
+        wrapper = Path(__file__).resolve().parent.parent / "examples" / "recipes" / "sleep-loop-worker.sh"
+        self.assertTrue(wrapper.is_file())
+        with tempfile.TemporaryDirectory() as tmp:
+            db_p = Path(tmp) / "logs.db"
+            spend_a = Path(tmp) / "spend_a.txt"
+            spend_b = Path(tmp) / "spend_b.txt"
+            spend_c = Path(tmp) / "spend_c.txt"
+            con = sqlite3.connect(str(db_p))
+            con.execute("CREATE TABLE logs (id TEXT, cost REAL)")
+            con.execute("INSERT INTO logs VALUES ('pre', 1.5)")
+            con.commit()
+            con.close()
+
+            # Case A: worker succeeds and incurs $0.375 in Bifrost logs.db
+            env_a = dict(os.environ)
+            env_a["BIFROST_LOGS_DB"] = str(db_p)
+            env_a["TASK_SPEND_FILE"] = str(spend_a)
+            env_a.pop("ASKIT_TASK_SPEND_FILE", None)
+            p_a = subprocess.run(
+                [
+                    "bash",
+                    str(wrapper),
+                    "python3",
+                    "-c",
+                    f"import sqlite3; c=sqlite3.connect({str(db_p)!r}); c.execute(\"INSERT INTO logs VALUES ('w1', 0.375)\"); c.commit(); c.close()",
+                ],
+                env=env_a,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(p_a.returncode, 0, p_a.stderr)
+            self.assertAlmostEqual(float(spend_a.read_text(encoding="utf-8").strip()), 0.375, places=6)
+
+            # Case B: worker fails (exit 7) after incurring $0.125 -> preserves exit 7 and writes fallback spend file
+            env_b = dict(os.environ)
+            env_b["BIFROST_LOGS_DB"] = str(db_p)
+            env_b.pop("TASK_SPEND_FILE", None)
+            env_b["ASKIT_TASK_SPEND_FILE"] = str(spend_b)
+            p_b = subprocess.run(
+                [
+                    "bash",
+                    str(wrapper),
+                    "python3",
+                    "-c",
+                    f"import sqlite3, sys; c=sqlite3.connect({str(db_p)!r}); c.execute(\"INSERT INTO logs VALUES ('w2', 0.125)\"); c.commit(); c.close(); sys.exit(7)",
+                ],
+                env=env_b,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(p_b.returncode, 7)
+            self.assertAlmostEqual(float(spend_b.read_text(encoding="utf-8").strip()), 0.125, places=6)
+
+            # Case C: missing logs.db degrades cleanly to 0.000000
+            env_c = dict(os.environ)
+            env_c["BIFROST_LOGS_DB"] = str(Path(tmp) / "missing.db")
+            env_c["TASK_SPEND_FILE"] = str(spend_c)
+            p_c = subprocess.run(["bash", str(wrapper), "true"], env=env_c, capture_output=True, text=True, check=False)
+            self.assertEqual(p_c.returncode, 0)
+            self.assertAlmostEqual(float(spend_c.read_text(encoding="utf-8").strip()), 0.0, places=6)
+
 
 if __name__ == "__main__":
     unittest.main()
