@@ -2,6 +2,16 @@
 
 All notable changes to `bifrost-agent-kit` are documented in this file.
 
+## [2.2.0] - 2026-12-26
+
+- **Lossless async detach-on-deadline (`poll_job` tool + `detach_after_s`, `scripts/bifrost-mcp-server.py`, `scripts/bifrost-mcp-http.py`):**
+  - Long-running `ask_model` and `compare_models` calls that exceed `detach_after_s` (default `230s` via `BIFROST_MCP_DETACH_AFTER_S`, safely under 300s MCP host deadlines; `0` disables) now detach seamlessly into a background thread (with upstream timeout extended to `BIFROST_MCP_BG_TIMEOUT_S`, default `600s`) instead of dropping the socket (`499`) and discarding minutes of reasoning/thinking.
+  - Added `poll_job(job_id, wait_s=220)` (and `poll_job(job_id="list")`) to collect the full lossless response and quorum receipt once ready.
+- **Lossless LCP prompt-cache splitting for Anthropic (`_split_anthropic_cache_prefix`):**
+  - Tracks recent `cache_prefix` values per model in a bounded in-memory LRU and automatically splits a mutated tail at the line-aligned Longest Common Prefix boundary (`>= 4096` chars), keeping byte-identical input tokens while preserving hot `cache_read` on the unchanged prefix and emitting `[cache-lcp: ...]` / `[cache-drift: diverged@char=...]` diagnostics.
+- **In-flight singleflight deduplication (`_singleflight_call`):**
+  - Coalesces concurrent identical stateless calls (opt-out via `BIFROST_MCP_SINGLEFLIGHT=0`) into one upstream request without altering outputs.
+
 ## [2.1.1] - 2026-12-26
 
 - **Bifrost spend-delta worker wrapper (`examples/recipes/sleep-loop-worker.sh`):** added a thin, zero-coupling POSIX/Python wrapper that snapshots read-only `SUM(cost)` from `BIFROST_LOGS_DB` before and after any CLI worker invocation (e.g. `codex exec`), writes the exact USD delta atomically to `$TASK_SPEND_FILE` (or `$ASKIT_TASK_SPEND_FILE`), and preserves the worker's exact exit code.

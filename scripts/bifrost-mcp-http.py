@@ -64,6 +64,7 @@ def build_fastmcp_server(*, host: str = "127.0.0.1", port: int = 8089):
         reasoning_effort: str | None = None,
         max_tokens: int | None = None,
         timeout_s: int | None = None,
+        detach_after_s: float | None = None,
     ) -> str:
         """Send a prompt to a model or abstract role routed through local Bifrost."""
         args: dict[str, Any] = {
@@ -79,6 +80,7 @@ def build_fastmcp_server(*, host: str = "127.0.0.1", port: int = 8089):
             "reasoning_effort": reasoning_effort,
             "max_tokens": max_tokens,
             "timeout_s": timeout_s,
+            "detach_after_s": detach_after_s,
         }
         return core.tool_ask_model({k: v for k, v in args.items() if v is not None})
 
@@ -96,6 +98,7 @@ def build_fastmcp_server(*, host: str = "127.0.0.1", port: int = 8089):
         reasoning_effort: str | None = None,
         min_quorum: int | None = None,
         timeout_s: int | None = None,
+        detach_after_s: float | None = None,
     ) -> str:
         """Query 2 to 6 Bifrost roles/models in parallel and mint a receipt/v1 quorum record."""
         args: dict[str, Any] = {
@@ -111,8 +114,14 @@ def build_fastmcp_server(*, host: str = "127.0.0.1", port: int = 8089):
             "reasoning_effort": reasoning_effort,
             "min_quorum": min_quorum,
             "timeout_s": timeout_s,
+            "detach_after_s": detach_after_s,
         }
         return core.tool_compare_models({k: v for k, v in args.items() if v is not None})
+
+    @app.tool()
+    def poll_job(job_id: str | None = None, wait_s: float = 220.0) -> str:
+        """Poll a detached long-running ask_model/compare_models job (or list active jobs)."""
+        return core.tool_poll_job({"job_id": job_id, "wait_s": wait_s})
 
     @app.tool()
     def bifrost_status(days: int = 7) -> str:

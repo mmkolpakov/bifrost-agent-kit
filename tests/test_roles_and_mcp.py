@@ -1616,6 +1616,160 @@ class TestMegaSessionTimeoutsAndQuorum(unittest.TestCase):
             self.assertEqual(p_c.returncode, 0)
             self.assertAlmostEqual(float(spend_c.read_text(encoding="utf-8").strip()), 0.0, places=6)
 
+    def test_v220_lcp_prefix_splitting_singleflight_and_async_detach_poll_job(self) -> None:
+        import re
+        import threading
+
+        # 1) Lossless LCP prefix splitting & drift detection
+        stable = ("Section line with deterministic engineering context.\n" * 120)  # ~6,120 chars >= 4096
+        tail_v1 = "DELTA_V1: first round diff\n" * 10
+        tail_v2 = "DELTA_V2: second round diff with edits\n" * 10
+        p1 = stable + tail_v1
+        p2 = stable + tail_v2
+        p_drift = "HEADER_A: " + stable
+        p_drift2 = "HEADER_B: " + stable
+
+        with mock.patch.dict(mcp_server._PREFIX_LRU, {}, clear=True):
+            cc = {"type": "ephemeral"}
+            b1, d1 = mcp_server._split_anthropic_cache_prefix("gw-anthropic/claude-opus-5-6", p1, cc)
+            self.assertEqual(len(b1), 1)
+            self.assertIsNone(d1)
+            self.assertEqual("".join(b["text"] for b in b1), p1)
+
+            b2, d2 = mcp_server._split_anthropic_cache_prefix("gw-anthropic/claude-opus-5-6", p2, cc)
+            self.assertEqual(len(b2), 2)
+            self.assertEqual("".join(b["text"] for b in b2), p2)  # 100% lossless byte-for-byte
+            self.assertEqual(b2[0]["text"], stable)
+            self.assertEqual(b2[0]["cache_control"], cc)
+            self.assertEqual(b2[1]["text"], tail_v2)
+            self.assertIn("[cache-lcp:", d2 or "")
+
+            # Exact repeat stays 1 block with no drift
+            b2_rep, d2_rep = mcp_server._split_anthropic_cache_prefix("gw-anthropic/claude-opus-5-6", p2, cc)
+            self.assertEqual(len(b2_rep), 1)
+            self.assertIsNone(d2_rep)
+
+            # Early header mutation emits kvdiff-style cache-drift diagnostic
+            mcp_server._split_anthropic_cache_prefix("gw-anthropic/claude-sonnet-5-6", p_drift, cc)
+            bd, dd = mcp_server._split_anthropic_cache_prefix("gw-anthropic/claude-sonnet-5-6", p_drift2, cc)
+            self.assertEqual(len(bd), 1)
+            self.assertEqual("".join(b["text"] for b in bd), p_drift2)
+            self.assertIn("[cache-drift: diverged@char=7]", dd or "")
+
+        # 2) In-flight singleflight deduplication (stateless coalesces to 1 upstream call; failure propagates & cleans up)
+        call_count = 0
+        count_lock = threading.Lock()
+        release_ev = threading.Event()
+        entered_ev = threading.Event()
+
+        def fake_sf_http(_method, _url, body=None, **_kw):
+            nonlocal call_count
+            with count_lock:
+                call_count += 1
+            entered_ev.set()
+            release_ev.wait(timeout=2.0)
+            return {
+                "content": [{"type": "text", "text": "singleflight ok"}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 100, "output_tokens": 10},
+            }
+
+        with (
+            mock.patch.object(mcp_server, "_http_json", side_effect=fake_sf_http),
+            mock.patch.dict(mcp_server._SINGLEFLIGHT, {}, clear=True),
+        ):
+            outs: list[str] = ["", ""]
+
+            def _worker(idx: int) -> None:
+                outs[idx] = mcp_server.tool_ask_model(
+                    {"model": "gw-anthropic/claude-sonnet-5-6", "prompt": "identical concurrent prompt", "detach_after_s": 0}
+                )
+
+            t1 = threading.Thread(target=_worker, args=(0,))
+            t2 = threading.Thread(target=_worker, args=(1,))
+            t1.start()
+            self.assertTrue(entered_ev.wait(timeout=1.0))
+            t2.start()
+            time.sleep(0.05)
+            release_ev.set()
+            t1.join(timeout=2.0)
+            t2.join(timeout=2.0)
+            self.assertEqual(call_count, 1)
+            self.assertEqual(sum("[coalesced]" in o for o in outs), 1)
+            self.assertTrue(all("singleflight ok" in o for o in outs))
+            self.assertEqual(len(mcp_server._SINGLEFLIGHT), 0)
+
+        # 3) Async detach-on-deadline & poll_job for ask_model and compare_models
+        def slow_http(_method, _url, body=None, **_kw):
+            m = str((body or {}).get("model") or "")
+            if "slow" in m:
+                time.sleep(0.14)
+            if "fail" in m:
+                time.sleep(0.08)
+                raise RuntimeError("boom in bg")
+            return {
+                "content": [{"type": "text", "text": f"done:{m}"}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 50, "output_tokens": 12},
+            }
+
+        with (
+            mock.patch.object(mcp_server, "_http_json", side_effect=slow_http),
+            mock.patch.dict(mcp_server._ASYNC_JOBS, {}, clear=True),
+            mock.patch.dict(mcp_server._SINGLEFLIGHT, {}, clear=True),
+        ):
+            # Sync fast call does NOT leave entries in _ASYNC_JOBS
+            fast_out = mcp_server.tool_ask_model(
+                {"model": "gw-anthropic/fast", "prompt": "hi", "detach_after_s": 2.0}
+            )
+            self.assertIn("done:gw-anthropic/fast", fast_out)
+            self.assertEqual(len(mcp_server._ASYNC_JOBS), 0)
+
+            # Slow ask_model detaches at 0.03s, upstream finishes uninterrupted, poll_job collects full text
+            det_out = mcp_server.tool_ask_model(
+                {"model": "gw-anthropic/slow", "prompt": "deep thought", "detach_after_s": 0.03}
+            )
+            self.assertIn("[async-job: status=running job_id=", det_out)
+            m_id = re.search(r"job_id=(j_[0-9a-f]+)", det_out)
+            self.assertIsNotNone(m_id)
+            jid = m_id.group(1)
+            listed = mcp_server.tool_poll_job({"job_id": "list"})
+            self.assertIn(jid, listed)
+            final_out = mcp_server.tool_poll_job({"job_id": jid, "wait_s": 2.0})
+            self.assertIn("done:gw-anthropic/slow", final_out)
+
+            # Slow compare_models detaches as a cohesive quorum job and finishes with COMPLETE receipt
+            cmp_det = mcp_server.tool_compare_models({
+                "models": ["gw-anthropic/fast", "gw-anthropic/slow"],
+                "prompt": "council check",
+                "detach_after_s": 0.03,
+            })
+            self.assertIn("[async-job: status=running job_id=", cmp_det)
+            m_cid = re.search(r"job_id=(j_[0-9a-f]+)", cmp_det)
+            self.assertIsNotNone(m_cid)
+            cmp_final = mcp_server.tool_poll_job({"job_id": m_cid.group(1), "wait_s": 2.0})
+            self.assertIn("status=COMPLETE", cmp_final)
+            self.assertIn("done:gw-anthropic/fast", cmp_final)
+            self.assertIn("done:gw-anthropic/slow", cmp_final)
+
+            # Failing detached job surfaces clear RuntimeError on poll_job
+            fail_det = mcp_server.tool_ask_model(
+                {"model": "gw-anthropic/fail", "prompt": "x", "detach_after_s": 0.02}
+            )
+            m_fid = re.search(r"job_id=(j_[0-9a-f]+)", fail_det)
+            self.assertIsNotNone(m_fid)
+            with self.assertRaises(RuntimeError) as cm_fail:
+                mcp_server.tool_poll_job({"job_id": m_fid.group(1), "wait_s": 2.0})
+            self.assertIn("boom in bg", str(cm_fail.exception))
+
+            # Validation guards
+            with self.assertRaises(KeyError):
+                mcp_server.tool_poll_job({"job_id": "j_doesnotexist"})
+            with self.assertRaises(ValueError):
+                mcp_server.tool_poll_job({"job_id": jid, "wait_s": 999})
+            with self.assertRaises(ValueError):
+                mcp_server.tool_ask_model({"model": "gw-anthropic/fast", "prompt": "x", "detach_after_s": -1})
+
 
 if __name__ == "__main__":
     unittest.main()

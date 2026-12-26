@@ -25,6 +25,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import uuid
 from typing import Any
 
 _ROLE_UA_RE = re.compile(r"\brole=([A-Za-z0-9_-]+)\b")
@@ -178,8 +179,17 @@ CHAT_PROVIDERS = {
 }
 
 SERVER_NAME = "bifrost-models"
-SERVER_VERSION = "2.1.1"
+SERVER_VERSION = "2.2.0"
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
+DEFAULT_DETACH_AFTER_S = 230.0
+MAX_DETACH_AFTER_S = 290.0
+DEFAULT_BG_TIMEOUT_S = 600
+MAX_ASYNC_JOBS = 64
+MAX_RUNNING_JOBS = 32
+ASYNC_JOB_TTL_S = 3600.0
+LCP_MIN_STABLE_CHARS = 4096
+LCP_MAX_PREFIX_CHARS = 512_000
+LCP_LRU_PER_MODEL = 8
 _TRANSPORT_MODE = "inproc"  # Flipped to "mcp-stdio" ONLY inside main()
 _SCRIPT_PATH = os.path.abspath(__file__)
 _SERVER_VER_RE = re.compile(r'^SERVER_VERSION\s*=\s*"([^"]+)"', re.MULTILINE)
@@ -715,6 +725,10 @@ TOOLS: list[dict[str, Any]] = [
                 "max_tokens": {"type": "integer"},
                 "temperature": {"type": "number"},
                 "timeout_s": {"type": "integer", "default": DEFAULT_TIMEOUT_S},
+                "detach_after_s": {
+                    "type": "number",
+                    "description": "Optional sync wait cap (seconds, default 230 via BIFROST_MCP_DETACH_AFTER_S; 0 disables). If exceeded, upstream continues uninterrupted in background and returns a job_id for poll_job.",
+                },
             },
             "additionalProperties": False,
         },
@@ -759,6 +773,10 @@ TOOLS: list[dict[str, Any]] = [
                 "reasoning_effort": {"type": "string", "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max"]},
                 "max_tokens": {"type": "integer"},
                 "timeout_s": {"type": "integer", "default": DEFAULT_TIMEOUT_S},
+                "detach_after_s": {
+                    "type": "number",
+                    "description": "Optional sync wait cap (seconds, default 230; 0 disables). If exceeded, quorum fan-out continues in background and returns a job_id for poll_job.",
+                },
                 "min_quorum": {
                     "type": "integer",
                     "minimum": 1,
@@ -784,6 +802,18 @@ TOOLS: list[dict[str, Any]] = [
                 "timeout_s": {"type": "integer", "default": DEFAULT_TIMEOUT_S},
             },
             "required": ["prompt"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "poll_job",
+        "description": "Wait for or inspect a detached long-running ask_model / compare_models async job without interrupting its upstream stream. Omit job_id (or pass 'list') to list active/recent jobs.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "job_id": {"type": "string", "description": "Job ID returned by a detached ask_model/compare_models call, or 'list'."},
+                "wait_s": {"type": "number", "default": 220, "description": "Max seconds to wait for completion before returning running status (0..240)."},
+            },
             "additionalProperties": False,
         },
     },
@@ -1754,6 +1784,288 @@ def _anthropic_cache_control(cache_ttl: str | None) -> dict[str, str]:
     return {"type": "ephemeral"}
 
 
+_PREFIX_LOCK = threading.Lock()
+_PREFIX_LRU: dict[str, list[str]] = {}
+
+
+def _lcp_len(a: str, b: str) -> int:
+    if not a or not b:
+        return 0
+    return len(os.path.commonprefix((a, b)))
+
+
+def _split_anthropic_cache_prefix(
+    model: str,
+    cache_prefix: str,
+    cc: dict[str, str],
+) -> tuple[list[dict[str, Any]], str | None]:
+    """Lossless LCP-aware Anthropic cache_prefix splitter (inspired by kvdiff/permafrost).
+
+    Guarantees `"".join(b["text"] for b in blocks) == cache_prefix` byte-for-byte.
+    When a mutated tail follows a long stable prefix (>= LCP_MIN_STABLE_CHARS), places a
+    `cache_control` breakpoint at the line-aligned LCP boundary so the stable prefix stays
+    warm in cache across waves instead of paying +25% cache-write on every call.
+    """
+    if not cache_prefix:
+        return [], None
+    key = (model or "").strip().lower()
+    best_lcp = -1
+    had_prior = False
+    with _PREFIX_LOCK:
+        prev_list = _PREFIX_LRU.get(key) or []
+        if prev_list:
+            had_prior = True
+            for prev in prev_list:
+                n = _lcp_len(prev, cache_prefix)
+                if n > best_lcp:
+                    best_lcp = n
+        if len(cache_prefix) <= LCP_MAX_PREFIX_CHARS:
+            updated = [p for p in prev_list if p != cache_prefix]
+            updated.append(cache_prefix)
+            if len(updated) > LCP_LRU_PER_MODEL:
+                updated = updated[-LCP_LRU_PER_MODEL:]
+            _PREFIX_LRU[key] = updated
+
+    if not had_prior or len(cache_prefix) < LCP_MIN_STABLE_CHARS:
+        return [{"type": "text", "text": cache_prefix, "cache_control": dict(cc)}], None
+
+    if best_lcp == len(cache_prefix):
+        return [{"type": "text", "text": cache_prefix, "cache_control": dict(cc)}], None
+
+    if best_lcp >= LCP_MIN_STABLE_CHARS:
+        split_idx = best_lcp
+        # Prefer a clean newline boundary (up to 2048 chars back), else whitespace (up to 128 chars)
+        nl = cache_prefix.rfind("\n", max(LCP_MIN_STABLE_CHARS, split_idx - 2048), split_idx)
+        if nl >= LCP_MIN_STABLE_CHARS:
+            split_idx = nl + 1
+        else:
+            ws = cache_prefix.rfind(" ", max(LCP_MIN_STABLE_CHARS, split_idx - 128), split_idx)
+            if ws >= LCP_MIN_STABLE_CHARS:
+                split_idx = ws + 1
+        stable = cache_prefix[:split_idx]
+        tail = cache_prefix[split_idx:]
+        if stable and tail:
+            blocks: list[dict[str, Any]] = [
+                {"type": "text", "text": stable, "cache_control": dict(cc)},
+            ]
+            tail_blk: dict[str, Any] = {"type": "text", "text": tail}
+            if len(tail) >= LCP_MIN_STABLE_CHARS:
+                tail_blk["cache_control"] = dict(cc)
+            blocks.append(tail_blk)
+            tag = f"[cache-lcp: stable={len(stable) / 1024.0:.1f}KB delta={len(tail) / 1024.0:.1f}KB]"
+            return blocks, tag
+
+    diag = f"[cache-drift: diverged@char={best_lcp}]" if best_lcp > 0 else None
+    return [{"type": "text", "text": cache_prefix, "cache_control": dict(cc)}], diag
+
+
+_SINGLEFLIGHT_LOCK = threading.Lock()
+_SINGLEFLIGHT: dict[str, dict[str, Any]] = {}
+
+
+def _singleflight_enabled() -> bool:
+    raw = os.environ.get("BIFROST_MCP_SINGLEFLIGHT", "1").strip().lower()
+    return raw not in ("0", "false", "no", "off")
+
+
+def _singleflight_key(payload_parts: dict[str, Any]) -> str:
+    raw = json.dumps(payload_parts, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _singleflight_call(key: str, fn: Any) -> tuple[Any, bool]:
+    """Coalesce identical concurrent in-flight calls; returns `(result, was_coalesced)`."""
+    if not _singleflight_enabled():
+        return fn(), False
+    with _SINGLEFLIGHT_LOCK:
+        entry = _SINGLEFLIGHT.get(key)
+        if entry is None:
+            entry = {"event": threading.Event(), "result": None, "exc": None}
+            _SINGLEFLIGHT[key] = entry
+            is_leader = True
+        else:
+            is_leader = False
+    if not is_leader:
+        entry["event"].wait()
+        if entry["exc"] is not None:
+            raise entry["exc"]
+        return entry["result"], True
+    try:
+        res = fn()
+        entry["result"] = res
+        return res, False
+    except Exception as exc:
+        entry["exc"] = exc
+        raise
+    finally:
+        with _SINGLEFLIGHT_LOCK:
+            if _SINGLEFLIGHT.get(key) is entry:
+                _SINGLEFLIGHT.pop(key, None)
+        entry["event"].set()
+
+
+_JOBS_LOCK = threading.Lock()
+_ASYNC_JOBS: dict[str, dict[str, Any]] = {}
+
+
+def _resolve_detach_after_s(raw_arg: Any = None) -> float:
+    if raw_arg is not None:
+        if isinstance(raw_arg, bool) or not isinstance(raw_arg, (int, float)):
+            raise ValueError(f"'detach_after_s' must be a number in [0, {int(MAX_DETACH_AFTER_S)}], got {raw_arg!r}.")
+        val = float(raw_arg)
+        if not math.isfinite(val) or val < 0.0 or val > MAX_DETACH_AFTER_S:
+            raise ValueError(f"'detach_after_s' must be in [0, {int(MAX_DETACH_AFTER_S)}], got {raw_arg!r}.")
+        return val
+    env_raw = os.environ.get("BIFROST_MCP_DETACH_AFTER_S")
+    if env_raw is None or not env_raw.strip():
+        return DEFAULT_DETACH_AFTER_S
+    return _parse_nonneg_float(env_raw, default=DEFAULT_DETACH_AFTER_S, hi=MAX_DETACH_AFTER_S)
+
+
+def _resolve_bg_timeout_s() -> int:
+    return _parse_bounded_int(
+        os.environ.get("BIFROST_MCP_BG_TIMEOUT_S"),
+        default=DEFAULT_BG_TIMEOUT_S,
+        lo=60,
+        hi=1800,
+    )
+
+
+def _evict_stale_jobs_locked(now_mono: float) -> None:
+    expired = [
+        jid for jid, rec in _ASYNC_JOBS.items()
+        if rec["status"] != "running" and rec["finished_mono"] is not None and (now_mono - rec["finished_mono"]) > ASYNC_JOB_TTL_S
+    ]
+    for jid in expired:
+        _ASYNC_JOBS.pop(jid, None)
+    if len(_ASYNC_JOBS) > MAX_ASYNC_JOBS:
+        done_ids = sorted(
+            (jid for jid, rec in _ASYNC_JOBS.items() if rec["status"] != "running"),
+            key=lambda jid: _ASYNC_JOBS[jid]["finished_mono"] or 0.0,
+        )
+        for jid in done_ids[: max(0, len(_ASYNC_JOBS) - MAX_ASYNC_JOBS)]:
+            _ASYNC_JOBS.pop(jid, None)
+
+
+def _format_running_job_notice(job: dict[str, Any]) -> str:
+    elapsed = int(round(max(0.0, time.monotonic() - job["created_mono"])))
+    prog = job.get("progress") or {}
+    prog_part = ""
+    if "total" in prog:
+        prog_part = f" completed={prog.get('completed', 0)}/{prog['total']}"
+    return (
+        f"[async-job: status=running job_id={job['job_id']} kind={job['kind']} "
+        f"label={job['label']} elapsed={elapsed}s{prog_part}]\n\n"
+        f"Upstream stream continues uninterrupted in background. "
+        f"Call `poll_job(job_id=\"{job['job_id']}\", wait_s=220)` to collect the complete response."
+    )
+
+
+def _run_with_detach(
+    *,
+    kind: str,
+    label: str,
+    fn: Any,
+    detach_after_s: float,
+    progress: dict[str, Any] | None = None,
+) -> str:
+    if detach_after_s <= 0.0:
+        return str(fn())
+    now_mono = time.monotonic()
+    with _JOBS_LOCK:
+        _evict_stale_jobs_locked(now_mono)
+        running_cnt = sum(1 for rec in _ASYNC_JOBS.values() if rec["status"] == "running")
+        if running_cnt >= MAX_RUNNING_JOBS:
+            # Saturated — log warning and run synchronously instead of rejecting work
+            _log(f"Async job registry saturated ({running_cnt}/{MAX_RUNNING_JOBS} running); executing {kind}:{label} synchronously.")
+            return str(fn())
+        job_id = f"j_{uuid.uuid4().hex[:12]}"
+        job: dict[str, Any] = {
+            "job_id": job_id,
+            "kind": kind,
+            "label": label,
+            "status": "running",
+            "created_mono": now_mono,
+            "created_at": _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds"),
+            "finished_mono": None,
+            "result": None,
+            "error": None,
+            "exc": None,
+            "done_event": threading.Event(),
+            "progress": progress or {},
+        }
+        _ASYNC_JOBS[job_id] = job
+
+    def _bg_worker() -> None:
+        try:
+            res = str(fn())
+            with _JOBS_LOCK:
+                job["result"] = res
+                job["status"] = "completed"
+                job["finished_mono"] = time.monotonic()
+        except Exception as exc:
+            with _JOBS_LOCK:
+                job["error"] = str(exc)
+                job["exc"] = exc
+                job["status"] = "failed"
+                job["finished_mono"] = time.monotonic()
+        finally:
+            job["done_event"].set()
+
+    th = threading.Thread(target=_bg_worker, name=f"mcp-job-{job_id}", daemon=True)
+    th.start()
+
+    if job["done_event"].wait(timeout=detach_after_s):
+        with _JOBS_LOCK:
+            _ASYNC_JOBS.pop(job_id, None)
+            exc = job["exc"]
+            res = job["result"]
+        if exc is not None:
+            raise exc
+        return str(res or "")
+
+    _emit_mcp_event("job_detached", kind=kind, label=label, job_id=job_id, detach_after_s=detach_after_s)
+    return _format_running_job_notice(job)
+
+
+def tool_poll_job(args: dict[str, Any]) -> str:
+    raw_id = str(args.get("job_id") or "").strip()
+    now_mono = time.monotonic()
+    with _JOBS_LOCK:
+        _evict_stale_jobs_locked(now_mono)
+        if not raw_id or raw_id.lower() == "list":
+            if not _ASYNC_JOBS:
+                return "(no async jobs)"
+            lines = []
+            for jid, rec in sorted(_ASYNC_JOBS.items(), key=lambda kv: kv[1]["created_mono"], reverse=True):
+                el = int(round((rec["finished_mono"] or now_mono) - rec["created_mono"]))
+                lines.append(f"- {jid}  status={rec['status']}  kind={rec['kind']}  label={rec['label']}  elapsed={el}s")
+            return "\n".join(lines)
+        job = _ASYNC_JOBS.get(raw_id)
+    if job is None:
+        raise KeyError(f"Unknown or expired async job_id: {raw_id!r}")
+
+    raw_wait = args.get("wait_s", 220)
+    if isinstance(raw_wait, bool) or not isinstance(raw_wait, (int, float)):
+        raise ValueError(f"'wait_s' must be a number in [0, 240], got {raw_wait!r}.")
+    wait_s = float(raw_wait)
+    if not math.isfinite(wait_s) or wait_s < 0.0 or wait_s > 240.0:
+        raise ValueError(f"'wait_s' must be in [0, 240], got {raw_wait!r}.")
+
+    if job["status"] == "running" and wait_s > 0.0:
+        job["done_event"].wait(timeout=wait_s)
+
+    with _JOBS_LOCK:
+        st = job["status"]
+        res = job["result"]
+        err = job["error"]
+    if st == "completed":
+        return str(res or "")
+    if st == "failed":
+        raise RuntimeError(f"Async job {raw_id} failed: {err}")
+    return _format_running_job_notice(job)
+
+
 def _load_cache_prefix_files(raw_paths: Any) -> str | None:
     """Load local text files deterministically into a byte-identical static cache_prefix block."""
     if raw_paths is None:
@@ -1906,16 +2218,13 @@ def _call_anthropic(
         and not cache_prefix
         and len(sys_joined) >= ANTHROPIC_AUTO_CACHE_SYSTEM_CHARS
     )
+    lcp_diag: str | None = None
     if cache_prefix or ((enable_turn_cache or auto_cache_sys) and sys_parts):
         sys_blocks: list[dict[str, Any]] = []
         if cache_prefix:
-            # Static-first: place pinned cache_prefix BEFORE any dynamic system prompt so
-            # turn-to-turn system tweaks never invalidate the cached prefix.
-            sys_blocks.append({
-                "type": "text",
-                "text": cache_prefix,
-                "cache_control": dict(cc),
-            })
+            # Static-first + LCP split: pin stable prefix before any mutated tail or dynamic system prompt.
+            prefix_blocks, lcp_diag = _split_anthropic_cache_prefix(model, cache_prefix, cc)
+            sys_blocks.extend(prefix_blocks)
             if sys_parts:
                 sys_blocks.append({"type": "text", "text": sys_joined})
         elif sys_parts:
@@ -1989,7 +2298,10 @@ def _call_anthropic(
     tok += f" out={_safe_int(u.get('output_tokens'))}"
     trunc_tag = " | truncated" if truncated else ""
     dur = _format_timing(ms, queue_ms=queue_ms, timing=timing)
-    return _CallResult(text, f"[{model} | {dur} | {tok}{trunc_tag}]", visible_text=raw_visible, truncated=truncated)
+    footer = f"[{model} | {dur} | {tok}{trunc_tag}]"
+    if lcp_diag:
+        footer = f"{footer} {lcp_diag}"
+    return _CallResult(text, footer, visible_text=raw_visible, truncated=truncated)
 
 
 def _call_chat(
@@ -2328,6 +2640,18 @@ def tool_ask_model(args: dict[str, Any]) -> str:
     explicit_timeout = _validate_explicit_timeout(args.get("timeout_s"))
     explicit_max_tokens = _validate_explicit_max_tokens(args.get("max_tokens"))
     timeout_s = explicit_timeout if explicit_timeout is not None else (role_timeout or DEFAULT_TIMEOUT_S)
+    allow_detach = bool(args.get("_allow_detach", True))
+    eff_detach = _resolve_detach_after_s(args.get("detach_after_s")) if allow_detach else 0.0
+    bg_override = args.get("_bg_timeout_s")
+    if explicit_timeout is None and role_timeout is None:
+        if eff_detach > 0.0:
+            upstream_timeout_s = max(timeout_s, _resolve_bg_timeout_s())
+        elif isinstance(bg_override, int) and bg_override > timeout_s:
+            upstream_timeout_s = bg_override
+        else:
+            upstream_timeout_s = timeout_s
+    else:
+        upstream_timeout_s = timeout_s
     idle_timeout_s = role_idle if role_idle is not None else DEFAULT_STREAM_IDLE_TIMEOUT_S
     eff_max_tokens = explicit_max_tokens if explicit_max_tokens is not None else role_max_tokens
     thread_id = _validate_thread_id(args.get("thread_id"))
@@ -2357,31 +2681,54 @@ def tool_ask_model(args: dict[str, Any]) -> str:
             msgs = new_msgs
             prompt_arg = args.get("prompt")
 
-        sem = _get_provider_semaphore(cand_model)
-        q0 = time.monotonic()
-        with sem:
-            queue_ms = int((time.monotonic() - q0) * 1000)
-            if proto == "anthropic":
-                res = _call_anthropic(
-                    cand_model, msgs, eff_system, eff_max_tokens, args.get("temperature"), timeout_s,
-                    role_tag=used_role, reasoning_effort=effort, images=images,
-                    cache_prefix=eff_prefix, enable_turn_cache=bool(thread_id),
-                    cache_ttl=cache_ttl, queue_ms=queue_ms, idle_timeout_s=idle_timeout_s,
-                )
-            elif proto == "chat":
-                res = _call_chat(
-                    cand_model, msgs, eff_system, effort, eff_max_tokens, args.get("temperature"), timeout_s,
-                    role_tag=used_role, images=images, cache_prefix=eff_prefix, queue_ms=queue_ms,
-                    idle_timeout_s=idle_timeout_s,
-                )
-            else:
-                res = _call_responses(
-                    cand_model, prompt_arg, msgs, eff_system, effort, eff_max_tokens, args.get("temperature"), timeout_s,
+        def _invoke_upstream() -> _CallResult:
+            sem = _get_provider_semaphore(cand_model)
+            q0 = time.monotonic()
+            with sem:
+                queue_ms = int((time.monotonic() - q0) * 1000)
+                if proto == "anthropic":
+                    return _call_anthropic(
+                        cand_model, msgs, eff_system, eff_max_tokens, args.get("temperature"), upstream_timeout_s,
+                        role_tag=used_role, reasoning_effort=effort, images=images,
+                        cache_prefix=eff_prefix, enable_turn_cache=bool(thread_id),
+                        cache_ttl=cache_ttl, queue_ms=queue_ms, idle_timeout_s=idle_timeout_s,
+                    )
+                if proto == "chat":
+                    return _call_chat(
+                        cand_model, msgs, eff_system, effort, eff_max_tokens, args.get("temperature"), upstream_timeout_s,
+                        role_tag=used_role, images=images, cache_prefix=eff_prefix, queue_ms=queue_ms,
+                        idle_timeout_s=idle_timeout_s,
+                    )
+                return _call_responses(
+                    cand_model, prompt_arg, msgs, eff_system, effort, eff_max_tokens, args.get("temperature"), upstream_timeout_s,
                     role_tag=used_role, images=images, cache_prefix=eff_prefix, queue_ms=queue_ms,
                     idle_timeout_s=idle_timeout_s,
                 )
 
+        temp_val = args.get("temperature")
+        can_coalesce = (not thread_id) and (temp_val is None or float(temp_val) == 0.0)
+        if can_coalesce:
+            sf_key = _singleflight_key({
+                "model": cand_model,
+                "role": used_role,
+                "system": eff_system,
+                "cache_prefix": eff_prefix,
+                "cache_ttl": cache_ttl,
+                "msgs": msgs,
+                "img_sha": hashlib.sha256("".join(b64 for _, b64 in images).encode("ascii")).hexdigest()[:16] if images else "",
+                "effort": effort,
+                "max_tokens": eff_max_tokens,
+                "temperature": temp_val,
+                "timeout_s": upstream_timeout_s,
+                "idle_timeout_s": idle_timeout_s,
+            })
+            res, was_coalesced = _singleflight_call(sf_key, _invoke_upstream)
+        else:
+            res, was_coalesced = _invoke_upstream(), False
+
         text, footer = res[0], res[1]
+        if was_coalesced:
+            footer = f"{footer} [coalesced]"
         is_truncated = bool(getattr(res, "truncated", False))
         visible_text = getattr(res, "visible_text", text)
         if thread_id and (text or is_truncated):
@@ -2410,37 +2757,46 @@ def tool_ask_model(args: dict[str, Any]) -> str:
             footer = f"{footer} {drift_tag}"
         return f"{text.strip() if text else '(empty response)'}\n\n{footer}"
 
-    last_exc: Exception | None = None
-    for idx, cand_model in enumerate(candidates):
-        try:
-            if thread_id:
-                with _get_thread_key_lock(thread_id, cand_model):
+    def _exec_all_candidates() -> str:
+        last_exc: Exception | None = None
+        for idx, cand_model in enumerate(candidates):
+            try:
+                if thread_id:
+                    with _get_thread_key_lock(thread_id, cand_model):
+                        out = _run_candidate(cand_model)
+                else:
                     out = _run_candidate(cand_model)
-            else:
-                out = _run_candidate(cand_model)
-            _record_model_outcome(cand_model, ok=True)
-            _emit_mcp_event(
-                "fallback_ok" if cand_model != primary_model else "call_ok",
-                role=used_role,
-                model=cand_model,
-                primary=primary_model,
-            )
-            return out
-        except Exception as exc:
-            last_exc = exc
-            _record_model_outcome(cand_model, ok=False, exc=exc)
-            _emit_mcp_event(
-                "deadline_timeout" if isinstance(exc, StreamDeadlineError) else "call_error",
-                role=used_role,
-                model=cand_model,
-                error_type=type(exc).__name__,
-            )
-            if idx + 1 < len(candidates) and _is_transient_fallback_error(exc):
-                _log(f"Transient error on {cand_model} ({exc}); falling back to {candidates[idx + 1]}")
-                continue
-            raise
-    assert last_exc is not None
-    raise last_exc
+                _record_model_outcome(cand_model, ok=True)
+                _emit_mcp_event(
+                    "fallback_ok" if cand_model != primary_model else "call_ok",
+                    role=used_role,
+                    model=cand_model,
+                    primary=primary_model,
+                )
+                return out
+            except Exception as exc:
+                last_exc = exc
+                _record_model_outcome(cand_model, ok=False, exc=exc)
+                _emit_mcp_event(
+                    "deadline_timeout" if isinstance(exc, StreamDeadlineError) else "call_error",
+                    role=used_role,
+                    model=cand_model,
+                    error_type=type(exc).__name__,
+                )
+                if idx + 1 < len(candidates) and _is_transient_fallback_error(exc):
+                    _log(f"Transient error on {cand_model} ({exc}); falling back to {candidates[idx + 1]}")
+                    continue
+                raise
+        assert last_exc is not None
+        raise last_exc
+
+    job_label = f"role:{used_role}" if used_role else primary_model
+    return _run_with_detach(
+        kind="ask_model",
+        label=job_label,
+        fn=_exec_all_candidates,
+        detach_after_s=eff_detach,
+    )
 
 
 def tool_compare_models(args: dict[str, Any]) -> str:
@@ -2474,6 +2830,9 @@ def tool_compare_models(args: dict[str, Any]) -> str:
             raise ValueError(f"'min_quorum' must be an integer in [1, {len(targets)}], got {raw_quorum!r}.")
         min_quorum = raw_quorum
 
+    eff_detach = _resolve_detach_after_s(args.get("detach_after_s"))
+    bg_timeout_s = _resolve_bg_timeout_s() if eff_detach > 0.0 else None
+
     # Resolve cache_prefix_files ONCE before fan-out so all compared models get byte-identical static prefix.
     merged_prefix = _merge_cache_prefix(args.get("cache_prefix"), args.get("cache_prefix_files"))
     shared = {
@@ -2487,81 +2846,98 @@ def tool_compare_models(args: dict[str, Any]) -> str:
         "reasoning_effort": args.get("reasoning_effort"),
         "max_tokens": args.get("max_tokens"),
         "timeout_s": args.get("timeout_s"),
+        "_allow_detach": False,
+        "_bg_timeout_s": bg_timeout_s,
     }
 
-    def _run_one(extra: dict[str, Any]) -> tuple[bool, str]:
-        try:
-            return True, tool_ask_model({**shared, **extra})
-        except Exception as exc:
-            return False, f"ERROR: {exc}"
+    progress: dict[str, Any] = {"completed": 0, "total": len(targets)}
+    prog_lock = threading.Lock()
 
-    results: dict[int, tuple[bool, str]] = {}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(targets))) as pool:
-        fmap = {pool.submit(_run_one, extra): i for i, (_, extra) in enumerate(targets)}
-        for fut in concurrent.futures.as_completed(fmap):
-            results[fmap[fut]] = fut.result()
+    def _run_compare() -> str:
+        def _run_one(extra: dict[str, Any]) -> tuple[bool, str]:
+            try:
+                return True, tool_ask_model({**shared, **extra})
+            except Exception as exc:
+                return False, f"ERROR: {exc}"
+            finally:
+                with prog_lock:
+                    progress["completed"] = int(progress.get("completed", 0)) + 1
 
-    total = len(targets)
-    succeeded = sum(1 for ok, _ in results.values() if ok)
-    failed_labels = [targets[i][0] for i in range(total) if not results[i][0]]
-    degraded = bool(failed_labels)
-    quorum_met = succeeded >= min_quorum
-    status = "COMPLETE" if not degraded else ("DEGRADED" if quorum_met else "INCONCLUSIVE")
-    roles_cfg = _load_roles(strict=False)
-    models_meta: list[dict[str, Any]] = []
-    for i, (lbl, extra) in enumerate(targets):
-        ok_i, txt_i = results[i]
-        m_slug = ""
-        fam = ""
-        if "role" in extra:
-            spec = roles_cfg.get(extra["role"])
-            if isinstance(spec, dict):
-                m_slug = str(spec.get("model") or "")
-                fam = str(spec.get("family") or "")
-        elif "model" in extra:
-            m_slug = str(extra["model"] or "")
-        prov = m_slug.split("/", 1)[0] if "/" in m_slug else ""
-        models_meta.append({
-            "target": lbl,
-            "model": m_slug,
-            "provider": prov,
-            "family": fam,
-            "ok": ok_i,
-            "output_sha256": hashlib.sha256(txt_i.encode("utf-8", errors="replace")).hexdigest()[:16] if ok_i else "",
-        })
-    receipt_id = _record_quorum_receipt(
-        targets=[lbl for lbl, _ in targets],
-        succeeded=succeeded,
-        total=total,
-        min_quorum=min_quorum,
-        quorum_met=quorum_met,
-        status=status,
-        prompt_text=prompt,
-        models_meta=models_meta,
-        shared_prefix=True,
-    )
-    quorum_parts = [
-        f"status={status}",
-        f"quorum_met={'true' if quorum_met else 'false'}",
-        f"succeeded={succeeded}/{total}",
-        f"min_quorum={min_quorum}",
-        f"degraded={'true' if degraded else 'false'}",
-    ]
-    if failed_labels:
-        safe_failed = [re.sub(r"[\s,\[\]]+", "_", lbl) for lbl in failed_labels]
-        quorum_parts.append(f"failed={','.join(safe_failed)}")
-    quorum_parts.extend([f"receipt_id={receipt_id}", f"transport={_TRANSPORT_MODE}"])
-    header = f"[quorum: {' '.join(quorum_parts)}]"
-    drift_tag = _check_on_disk_version_drift()
-    if drift_tag:
-        header += f"\n{drift_tag}"
-    if len(prompt) >= CACHE_HINT_MIN_CHARS and not shared["cache_prefix"] and not shared["thread_id"]:
-        header += (
-            "\n[cache-hint: prompt >=16KB without cache_prefix/thread_id; "
-            "pass shared grounding files via cache_prefix_files or cache_prefix (+ cache_ttl='1h' for waves >5m apart)]"
+        results: dict[int, tuple[bool, str]] = {}
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(targets))) as pool:
+            fmap = {pool.submit(_run_one, extra): i for i, (_, extra) in enumerate(targets)}
+            for fut in concurrent.futures.as_completed(fmap):
+                results[fmap[fut]] = fut.result()
+
+        total = len(targets)
+        succeeded = sum(1 for ok, _ in results.values() if ok)
+        failed_labels = [targets[i][0] for i in range(total) if not results[i][0]]
+        degraded = bool(failed_labels)
+        quorum_met = succeeded >= min_quorum
+        status = "COMPLETE" if not degraded else ("DEGRADED" if quorum_met else "INCONCLUSIVE")
+        roles_cfg = _load_roles(strict=False)
+        models_meta: list[dict[str, Any]] = []
+        for i, (lbl, extra) in enumerate(targets):
+            ok_i, txt_i = results[i]
+            m_slug = ""
+            fam = ""
+            if "role" in extra:
+                spec = roles_cfg.get(extra["role"])
+                if isinstance(spec, dict):
+                    m_slug = str(spec.get("model") or "")
+                    fam = str(spec.get("family") or "")
+            elif "model" in extra:
+                m_slug = str(extra["model"] or "")
+            prov = m_slug.split("/", 1)[0] if "/" in m_slug else ""
+            models_meta.append({
+                "target": lbl,
+                "model": m_slug,
+                "provider": prov,
+                "family": fam,
+                "ok": ok_i,
+                "output_sha256": hashlib.sha256(txt_i.encode("utf-8", errors="replace")).hexdigest()[:16] if ok_i else "",
+            })
+        receipt_id = _record_quorum_receipt(
+            targets=[lbl for lbl, _ in targets],
+            succeeded=succeeded,
+            total=total,
+            min_quorum=min_quorum,
+            quorum_met=quorum_met,
+            status=status,
+            prompt_text=prompt,
+            models_meta=models_meta,
+            shared_prefix=True,
         )
-    body = "\n\n---\n\n".join(f"## {label}\n\n{results[i][1]}" for i, (label, _) in enumerate(targets))
-    return f"{header}\n\n{body}"
+        quorum_parts = [
+            f"status={status}",
+            f"quorum_met={'true' if quorum_met else 'false'}",
+            f"succeeded={succeeded}/{total}",
+            f"min_quorum={min_quorum}",
+            f"degraded={'true' if degraded else 'false'}",
+        ]
+        if failed_labels:
+            safe_failed = [re.sub(r"[\s,\[\]]+", "_", lbl) for lbl in failed_labels]
+            quorum_parts.append(f"failed={','.join(safe_failed)}")
+        quorum_parts.extend([f"receipt_id={receipt_id}", f"transport={_TRANSPORT_MODE}"])
+        header = f"[quorum: {' '.join(quorum_parts)}]"
+        drift_tag = _check_on_disk_version_drift()
+        if drift_tag:
+            header += f"\n{drift_tag}"
+        if len(prompt) >= CACHE_HINT_MIN_CHARS and not shared["cache_prefix"] and not shared["thread_id"]:
+            header += (
+                "\n[cache-hint: prompt >=16KB without cache_prefix/thread_id; "
+                "pass shared grounding files via cache_prefix_files or cache_prefix (+ cache_ttl='1h' for waves >5m apart)]"
+            )
+        body = "\n\n---\n\n".join(f"## {label}\n\n{results[i][1]}" for i, (label, _) in enumerate(targets))
+        return f"{header}\n\n{body}"
+
+    return _run_with_detach(
+        kind="compare_models",
+        label=",".join(lbl for lbl, _ in targets),
+        fn=_run_compare,
+        detach_after_s=eff_detach,
+        progress=progress,
+    )
 
 
 def tool_run_codex_task(args: dict[str, Any]) -> str:
@@ -2778,6 +3154,7 @@ TOOL_HANDLERS = {
     "list_models": tool_list_models,
     "ask_model": tool_ask_model,
     "compare_models": tool_compare_models,
+    "poll_job": tool_poll_job,
     "run_codex_task": tool_run_codex_task,
     "bifrost_status": tool_bifrost_status,
 }
