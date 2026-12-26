@@ -2,6 +2,14 @@
 
 All notable changes to `bifrost-agent-kit` are documented in this file.
 
+## [2.2.1] - 2026-12-27
+
+- **Eliminate `diverged@char=50` cache misses on `cache_prefix_files` (`scripts/bifrost-mcp-server.py`):**
+  - `_load_cache_prefix_files` now sorts files stability-first (`(mtime_minute_bucket, -size, path)`) so immutable specs/grounding docs always precede recently edited files.
+  - `_split_anthropic_cache_prefix` now places a proactive Call-1 `cache_control` breakpoint before the newest/last `=== FILE: ... ===` section when `cache_prefix_files` has multiple files, so even Call #2 hits `cache_read` immediately on all stable files.
+- **Prevent legacy `timeout_s=300` echoes from capping detached jobs:** removed `"default": 300` from `ask_model`/`compare_models` schema and upgrade echoed `timeout_s=300` to the role/background budget when `detach_after_s > 0` (explicit shorter timeouts `< 300` remain strictly honored).
+- **Guardrail preset update (`presets/skills/AGENTS-skills-guardrail.md`):** codified the 1-Day Rule boundary, Code-Diet & Business-Drift Gate (net LOC delta + public-leak grep), and Objective Domain Oracles for perceptual/scientific tasks (FAD/CLAP/Audiobox Aesthetics, numeric oracles, rendered visual audits).
+
 ## [2.2.0] - 2026-12-26
 
 - **Lossless async detach-on-deadline (`poll_job` tool + `detach_after_s`, `scripts/bifrost-mcp-server.py`, `scripts/bifrost-mcp-http.py`):**

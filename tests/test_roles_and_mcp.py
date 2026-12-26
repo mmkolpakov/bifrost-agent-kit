@@ -1770,6 +1770,66 @@ class TestMegaSessionTimeoutsAndQuorum(unittest.TestCase):
             with self.assertRaises(ValueError):
                 mcp_server.tool_ask_model({"model": "gw-anthropic/fast", "prompt": "x", "detach_after_s": -1})
 
+    def test_v221_stability_sorted_cache_prefix_files_and_timeout_300_upgrade(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            spec = td / "immutable_spec.md"
+            edited = td / "active_edit.py"
+            spec.write_text("IMMUTABLE_SPEC_LINE\n" * 300, encoding="utf-8")  # ~6 KB >= 4096
+            edited.write_text("def v1():\n    return 1\n", encoding="utf-8")
+            # Make spec older than edited by 10 minutes
+            now = time.time()
+            os.utime(spec, (now - 600, now - 600))
+            os.utime(edited, (now, now))
+
+            # Caller passes edited file FIRST, immutable spec SECOND -> stability sort puts immutable spec FIRST!
+            merged = mcp_server._load_cache_prefix_files([str(edited), str(spec)])
+            assert merged is not None
+            self.assertLess(merged.index("IMMUTABLE_SPEC_LINE"), merged.index("def v1():"))
+
+            # Proactive Call-1 multi-file breakpoint pins immutable spec BEFORE edited file immediately!
+            with mock.patch.dict(mcp_server._PREFIX_LRU, {}, clear=True):
+                cc = {"type": "ephemeral"}
+                b1, d1 = mcp_server._split_anthropic_cache_prefix("gw-anthropic/claude-opus-5-6", merged, cc)
+                self.assertEqual(len(b1), 2)
+                self.assertEqual("".join(b["text"] for b in b1), merged)
+                self.assertIn("IMMUTABLE_SPEC_LINE", b1[0]["text"])
+                self.assertNotIn("def v1():", b1[0]["text"])
+                self.assertEqual(b1[0]["cache_control"], cc)
+                self.assertIn("def v1():", b1[1]["text"])
+                self.assertIn("[cache-lcp:", d1 or "")
+
+                # Disprover regression: single file containing literal "\n\n=== FILE: " MUST NOT falsely split!
+                fake_single = ("NORMAL_TEXT_LINE\n" * 300) + "\n\n=== FILE: fake.py ===\nmore text\n"
+                bs, ds = mcp_server._split_anthropic_cache_prefix("gw-anthropic/claude-sonnet-5-6", fake_single, cc)
+                self.assertEqual(len(bs), 1)
+                self.assertIsNone(ds)
+
+            # Echoed legacy timeout_s=300 under detach_after_s > 0 upgrades to role/bg timeout instead of capping at 300s
+            seen_timeouts: list[int] = []
+
+            def capture_http(_method, _url, body=None, timeout_s=0, **_kw):
+                seen_timeouts.append(int(timeout_s))
+                return {
+                    "content": [{"type": "text", "text": "ok"}],
+                    "stop_reason": "end_turn",
+                    "usage": {"input_tokens": 10, "output_tokens": 5},
+                }
+
+            rp = td / "roles.json"
+            rp.write_text(
+                json.dumps({"schema_version": 1, "roles": {"editor": {"model": "gw-anthropic/opus", "timeout_s": 450}}}),
+                encoding="utf-8",
+            )
+            with (
+                mock.patch.object(mcp_server, "BIFROST_ROLES_PATH", str(rp)),
+                mock.patch.object(mcp_server, "_http_json", side_effect=capture_http),
+                mock.patch.dict(mcp_server._SINGLEFLIGHT, {}, clear=True),
+            ):
+                mcp_server.tool_ask_model({"role": "editor", "prompt": "p1", "timeout_s": 300, "detach_after_s": 230})
+                mcp_server.tool_ask_model({"role": "editor", "prompt": "p2", "timeout_s": 60, "detach_after_s": 230})
+            self.assertEqual(seen_timeouts, [450, 60])
+
 
 if __name__ == "__main__":
     unittest.main()

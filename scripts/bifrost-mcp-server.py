@@ -179,7 +179,7 @@ CHAT_PROVIDERS = {
 }
 
 SERVER_NAME = "bifrost-models"
-SERVER_VERSION = "2.2.0"
+SERVER_VERSION = "2.2.1"
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
 DEFAULT_DETACH_AFTER_S = 230.0
 MAX_DETACH_AFTER_S = 290.0
@@ -724,7 +724,10 @@ TOOLS: list[dict[str, Any]] = [
                 "reasoning_effort": {"type": "string", "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max"]},
                 "max_tokens": {"type": "integer"},
                 "temperature": {"type": "number"},
-                "timeout_s": {"type": "integer", "default": DEFAULT_TIMEOUT_S},
+                "timeout_s": {
+                    "type": "integer",
+                    "description": "Optional upstream timeout override (seconds). Omit to use role timeout_s or 600s background budget when detach_after_s > 0.",
+                },
                 "detach_after_s": {
                     "type": "number",
                     "description": "Optional sync wait cap (seconds, default 230 via BIFROST_MCP_DETACH_AFTER_S; 0 disables). If exceeded, upstream continues uninterrupted in background and returns a job_id for poll_job.",
@@ -772,7 +775,10 @@ TOOLS: list[dict[str, Any]] = [
                 },
                 "reasoning_effort": {"type": "string", "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max"]},
                 "max_tokens": {"type": "integer"},
-                "timeout_s": {"type": "integer", "default": DEFAULT_TIMEOUT_S},
+                "timeout_s": {
+                    "type": "integer",
+                    "description": "Optional upstream timeout override (seconds). Omit to use role timeout_s or 600s background budget when detach_after_s > 0.",
+                },
                 "detach_after_s": {
                     "type": "number",
                     "description": "Optional sync wait cap (seconds, default 230; 0 disables). If exceeded, quorum fan-out continues in background and returns a job_id for poll_job.",
@@ -1786,6 +1792,8 @@ def _anthropic_cache_control(cache_ttl: str | None) -> dict[str, str]:
 
 _PREFIX_LOCK = threading.Lock()
 _PREFIX_LRU: dict[str, list[str]] = {}
+_FILE_BOUNDARY_CACHE: OrderedDict[str, int] = OrderedDict()
+_FILE_BOUNDARY_CACHE_MAX = 32
 
 
 def _lcp_len(a: str, b: str) -> int:
@@ -1826,7 +1834,28 @@ def _split_anthropic_cache_prefix(
                 updated = updated[-LCP_LRU_PER_MODEL:]
             _PREFIX_LRU[key] = updated
 
-    if not had_prior or len(cache_prefix) < LCP_MIN_STABLE_CHARS:
+    if not had_prior:
+        if len(cache_prefix) >= LCP_MIN_STABLE_CHARS:
+            # Proactive Call-1 multi-file breakpoint using exact recorded boundary offset
+            # from _load_cache_prefix_files (immune to literal "=== FILE: " inside file text).
+            digest_k = hashlib.sha256(cache_prefix.encode("utf-8")).hexdigest()[:16]
+            with _PREFIX_LOCK:
+                last_file_pos = _FILE_BOUNDARY_CACHE.get(digest_k, -1)
+            if last_file_pos >= LCP_MIN_STABLE_CHARS and last_file_pos < len(cache_prefix):
+                stable = cache_prefix[:last_file_pos]
+                tail = cache_prefix[last_file_pos:]
+                blocks: list[dict[str, Any]] = [
+                    {"type": "text", "text": stable, "cache_control": dict(cc)},
+                ]
+                tail_blk: dict[str, Any] = {"type": "text", "text": tail}
+                if len(tail) >= LCP_MIN_STABLE_CHARS:
+                    tail_blk["cache_control"] = dict(cc)
+                blocks.append(tail_blk)
+                tag = f"[cache-lcp: stable={len(stable) / 1024.0:.1f}KB delta={len(tail) / 1024.0:.1f}KB]"
+                return blocks, tag
+        return [{"type": "text", "text": cache_prefix, "cache_control": dict(cc)}], None
+
+    if len(cache_prefix) < LCP_MIN_STABLE_CHARS:
         return [{"type": "text", "text": cache_prefix, "cache_control": dict(cc)}], None
 
     if best_lcp == len(cache_prefix):
@@ -2077,7 +2106,7 @@ def _load_cache_prefix_files(raw_paths: Any) -> str | None:
     if len(raw_paths) > MAX_CACHE_PREFIX_FILES:
         raise ValueError(f"Too many cache_prefix_files ({len(raw_paths)} > {MAX_CACHE_PREFIX_FILES}).")
     seen_real: set[str] = set()
-    chunks: list[str] = []
+    loaded: list[tuple[int, str, str]] = []
     total_bytes = 0
     for idx, raw in enumerate(raw_paths):
         if not isinstance(raw, str) or not raw.strip():
@@ -2088,7 +2117,8 @@ def _load_cache_prefix_files(raw_paths: Any) -> str | None:
             continue
         if not os.path.isfile(real_p):
             raise FileNotFoundError(f"cache_prefix_files[{idx}] not found or not a regular file: {raw}")
-        size = os.path.getsize(real_p)
+        st = os.stat(real_p)
+        size = int(st.st_size)
         if size > MAX_CACHE_PREFIX_FILE_BYTES:
             raise ValueError(
                 f"cache_prefix_files[{idx}] exceeds {MAX_CACHE_PREFIX_FILE_BYTES} bytes: {raw} ({size} bytes)."
@@ -2104,15 +2134,40 @@ def _load_cache_prefix_files(raw_paths: Any) -> str | None:
         text = data.decode("utf-8", errors="replace")
         total_bytes += len(data)
         seen_real.add(real_p)
-        chunks.append(f"=== FILE: {norm_disp} ===\n{text}")
-    return "\n\n".join(chunks) if chunks else None
+        # Stability-first order: oldest-modified (nanosecond mtime) first, deterministic path tie-break
+        loaded.append((int(st.st_mtime_ns), norm_disp, f"=== FILE: {norm_disp} ===\n{text}"))
+    loaded.sort(key=lambda item: (item[0], item[1]))
+    chunks = [item[2] for item in loaded]
+    if not chunks:
+        return None
+    merged = "\n\n".join(chunks)
+    if len(chunks) >= 2:
+        # Exact offset right before the newest/last file section
+        boundary = len("\n\n".join(chunks[:-1]))
+        digest_k = hashlib.sha256(merged.encode("utf-8")).hexdigest()[:16]
+        with _PREFIX_LOCK:
+            _FILE_BOUNDARY_CACHE[digest_k] = boundary
+            _FILE_BOUNDARY_CACHE.move_to_end(digest_k)
+            while len(_FILE_BOUNDARY_CACHE) > _FILE_BOUNDARY_CACHE_MAX:
+                _FILE_BOUNDARY_CACHE.popitem(last=False)
+    return merged
 
 
 def _merge_cache_prefix(raw_prefix: Any, raw_files: Any) -> str | None:
     files_block = _load_cache_prefix_files(raw_files)
     text_prefix = str(raw_prefix) if raw_prefix is not None and str(raw_prefix).strip() else None
     parts = [p for p in (files_block, text_prefix) if p]
-    return "\n\n".join(parts) if parts else None
+    merged = "\n\n".join(parts) if parts else None
+    if merged and files_block and text_prefix:
+        # Preserve exact boundary right after the loaded files block (before inline text_prefix)
+        boundary = len(files_block)
+        digest_k = hashlib.sha256(merged.encode("utf-8")).hexdigest()[:16]
+        with _PREFIX_LOCK:
+            _FILE_BOUNDARY_CACHE[digest_k] = boundary
+            _FILE_BOUNDARY_CACHE.move_to_end(digest_k)
+            while len(_FILE_BOUNDARY_CACHE) > _FILE_BOUNDARY_CACHE_MAX:
+                _FILE_BOUNDARY_CACHE.popitem(last=False)
+    return merged
 
 
 def _check_on_disk_version_drift() -> str | None:
@@ -2643,6 +2698,7 @@ def tool_ask_model(args: dict[str, Any]) -> str:
     allow_detach = bool(args.get("_allow_detach", True))
     eff_detach = _resolve_detach_after_s(args.get("detach_after_s")) if allow_detach else 0.0
     bg_override = args.get("_bg_timeout_s")
+    detach_active = eff_detach > 0.0 or (isinstance(bg_override, int) and bg_override > 0)
     if explicit_timeout is None and role_timeout is None:
         if eff_detach > 0.0:
             upstream_timeout_s = max(timeout_s, _resolve_bg_timeout_s())
@@ -2650,6 +2706,12 @@ def tool_ask_model(args: dict[str, Any]) -> str:
             upstream_timeout_s = bg_override
         else:
             upstream_timeout_s = timeout_s
+    elif explicit_timeout == DEFAULT_TIMEOUT_S and detach_active:
+        # Callers echoing the legacy 300s default should not downgrade a detached background budget
+        bg_cap = role_timeout if (role_timeout is not None and role_timeout > DEFAULT_TIMEOUT_S) else (
+            bg_override if isinstance(bg_override, int) else _resolve_bg_timeout_s()
+        )
+        upstream_timeout_s = max(timeout_s, bg_cap)
     else:
         upstream_timeout_s = timeout_s
     idle_timeout_s = role_idle if role_idle is not None else DEFAULT_STREAM_IDLE_TIMEOUT_S

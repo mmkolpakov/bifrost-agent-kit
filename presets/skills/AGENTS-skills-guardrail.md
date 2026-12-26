@@ -3,9 +3,10 @@
 ### 1. Routing & Ceremony Budget
 - Prefer `superpowers` (`brainstorming`, `writing-plans`, `test-driven-development`, `systematic-debugging`, `requesting-code-review`) for software/UI/infra delivery, and `ARIS` (`idea-discovery`, `paper-plan`, `proof-writer`, `proof-checker`, `lean-formalize`, `citation-audit`, `paper-claim-audit`, `kill-argument`) for research, literature review, papers, or formal proofs. Combine freely on hybrid tasks under one single checklist.
 - Skip planning ceremonies for non-pivot edits (< ~30 lines), config/typo/doc tweaks, or when a repo's `AGENTS.md` defines its own workflow. Project `AGENTS.md` and direct user instructions override any skill.
-- **Prior-Art Funnel Gate (Buy/Adopt vs Build — Anti-NIH):**
-  - *Tiered scan before writing new tooling/subsystems:* fast-track `≤10` candidates for `150–1000 LOC`; full `50–300` GitHub/registry funnel (`MIT`/`Apache-2.0`/`BSD`) only before starting a new layer or `>1000 LOC` component. Skip on `<150 LOC` fixes.
+- **Prior-Art Funnel Gate & 1-Day Rule (Buy/Adopt vs Build — Anti-NIH):**
+  - *1-Day Rule boundary:* thin glue (`≤600 LOC`, ≤1 day) → scan `≤10` prior-art repos to spot dead-ends, then write a zero-dependency stdlib layer; heavy engines/platforms (`>1000 LOC` or >1 day maintenance) → run a `50–300` GitHub/registry funnel (`MIT`/`Apache-2.0`/`BSD`) and adopt a vetted standard. Skip on `<150 LOC` fixes.
   - *Adoptability filter:* require release/activity `≤6 mo`, `≥2` contributors (or established org), passing CI, acceptable license & transitive deps — never adopt raw hype or unmaintained wrappers.
+  - *Code-Diet & Business-Drift Gate:* never simplify UX/features to shrink LOC, yet actively replace hand-rolled bloat/duplicates with vetted MIT foundations; before closing any feature/PR, inspect `git diff --stat` (net LOC delta) and grep public docs/landings for leaked private repo URLs or internal paths.
   - *No churn:* re-run only when an explicit pain signal fires (bug, maintenance drag, major requirement shift) — never on a calendar timer; log rejected candidates in `docs/reviewed-not-adopted.md` so future sessions do not re-audit them.
 
 ### 2. Autonomous Execution Without Human Micromanagement
@@ -15,7 +16,7 @@
 
 ### 3. Stage Gate & Evidence Regimes
 - State the target stage (`RFC` / `Prototype` / `Pilot (RC)` / `Prod`) and done criteria before every review.
-- *Oracle-backed (code/build/security):* `FAIL`/`critical` requires a reproducible defect (`path:line`, broken build/BOM/security/stage gate); missing later-stage features on `Prototype` go under `deferred/info`.
+- *Oracle-backed (code/build/security/perceptual/scientific):* `FAIL`/`critical` requires a reproducible defect (`path:line`, broken build/BOM/security/stage gate); missing later-stage features on `Prototype` go under `deferred/info`. Never close perceptual or scientific domains (audio/music, 3D visuals, physics) on LLM self-judging ("listening/eyeballing") alone — bind completion to objective domain metrics (e.g. FAD/CLAP/Audiobox Aesthetics for music, numeric/artifact oracles for physics, real rendered audits for 3D/UI).
 - *No-oracle (RFC/idea/paper/narrative):* `FAIL` is admissible for unclear contribution, narrative collapse, absent novelty vs prior art, or `SHOULD-NOT-EXIST` (one sentence + cheapest falsifying test); advisory only.
 
 ### 4. Oracle-First 4-Contour Topology & Raw Inputs
