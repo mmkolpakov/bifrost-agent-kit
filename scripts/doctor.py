@@ -6,13 +6,16 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
+import socket
 import sqlite3
 import stat
 import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any
 
@@ -48,6 +51,66 @@ def _percentile(sorted_vals: list[float], q: float) -> float:
         return 0.0
     idx = min(len(sorted_vals) - 1, max(0, int(q * (len(sorted_vals) - 1))))
     return sorted_vals[idx]
+
+
+def check_provider_reachability(config_path: str, *, timeout_s: float = 1.5) -> list[str]:
+    """Check configured Bifrost provider base_urls (catching dead loopback entries like 127.0.0.1:8080)."""
+    warnings: list[str] = []
+    if not os.path.isfile(config_path):
+        return warnings
+    try:
+        with open(config_path, encoding="utf-8") as fh:
+            cfg = json.load(fh)
+    except Exception:
+        return warnings
+    providers = cfg.get("providers") if isinstance(cfg, dict) else None
+    if not isinstance(providers, dict):
+        return warnings
+    for pname, prec in sorted(providers.items()):
+        if not isinstance(prec, dict):
+            continue
+        net = prec.get("network_config") or {}
+        base_url = str(net.get("base_url") or prec.get("base_url") or "").strip()
+        if not base_url:
+            continue
+        parsed = urllib.parse.urlparse(base_url)
+        host = parsed.hostname
+        if not host:
+            continue
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        # Only TCP-probe loopback providers synchronously so doctor stays fast and offline-safe
+        if host in ("127.0.0.1", "localhost", "::1"):
+            try:
+                with socket.create_connection((host, port), timeout=timeout_s):
+                    pass
+            except OSError:
+                warnings.append(
+                    f"Provider '{pname}' loopback base_url ({base_url}) is unreachable — remove dead local provider or start service"
+                )
+    return warnings
+
+
+def check_codex_wire_compatibility(codex_config_path: str) -> list[str]:
+    """Warn if ~/.codex/config.toml routes an Anthropic/Claude model through wire_api='responses'."""
+    warnings: list[str] = []
+    if not os.path.isfile(codex_config_path):
+        return warnings
+    try:
+        with open(codex_config_path, encoding="utf-8") as fh:
+            txt = fh.read()
+    except Exception:
+        return warnings
+    m_model = re.search(r'^\s*model\s*=\s*"([^"]+)"', txt, re.M)
+    has_responses = bool(re.search(r'^\s*wire_api\s*=\s*"responses"', txt, re.M))
+    if m_model and has_responses:
+        mod = m_model.group(1).strip()
+        low = mod.lower()
+        if "anthropic" in low or "/claude-" in low or low.startswith("claude-"):
+            warnings.append(
+                f"{codex_config_path} routes Anthropic model '{mod}' via wire_api='responses' "
+                "(causes max_output_tokens failures; switch default model to an OpenAI-wire model)"
+            )
+    return warnings
 
 
 def check_runtime_health(health_path: str) -> int:
@@ -290,6 +353,12 @@ def main(argv: list[str] | None = None) -> int:
 
     health_path = os.path.expanduser(os.environ.get("BIFROST_HEALTH_PATH", "~/.cache/bifrost/health.json"))
     check_runtime_health(health_path)
+
+    for w in check_provider_reachability(os.path.join(BIFROST_DIR, "config.json")):
+        print(f"[WARN] {w}")
+    codex_cfg = os.path.expanduser(os.environ.get("CODEX_CONFIG_PATH", "~/.codex/config.toml"))
+    for w in check_codex_wire_compatibility(codex_cfg):
+        print(f"[WARN] {w}")
 
     logs_db = os.path.join(BIFROST_DIR, "logs.db")
     if os.path.isfile(logs_db):

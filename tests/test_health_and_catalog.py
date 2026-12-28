@@ -173,7 +173,7 @@ class TestCodexCatalogSync(unittest.TestCase):
             store, "gw/flaky-model", ok=False, http_status=503, now_ts=t0
         )
         raw = [
-            {"id": "gw-anthropic/claude-fable-5-2"},
+            {"id": "gw/gpt-6.3-astra"},
             {"id": "gw/flaky-model"},
             {"id": "gw/gpt-image-1"},
         ]
@@ -185,7 +185,7 @@ class TestCodexCatalogSync(unittest.TestCase):
         self.assertEqual(stats["included"], 1)
         self.assertEqual(stats["hidden_degraded"], 1)
         self.assertEqual(stats["skipped_non_chat"], 1)
-        self.assertEqual(entries[0]["slug"], "gw-anthropic/claude-fable-5-2")
+        self.assertEqual(entries[0]["slug"], "gw/gpt-6.3-astra")
         self.assertEqual(entries[0]["context_window"], 1_000_000)
         self.assertEqual(entries[0]["max_context_window"], 1_000_000)
         # Codex CLI 0.178+ required schema fields
@@ -206,7 +206,7 @@ class TestCodexCatalogSync(unittest.TestCase):
         )
         self.assertEqual(stats_all["included"], 2)
         flaky = next(e for e in all_entries if e["slug"] == "gw/flaky-model")
-        healthy = next(e for e in all_entries if e["slug"] == "gw-anthropic/claude-fable-5-2")
+        healthy = next(e for e in all_entries if e["slug"] == "gw/gpt-6.3-astra")
         self.assertIn("[!", flaky["display_name"])
         self.assertGreater(flaky["priority"], healthy["priority"] + 5000)
 
@@ -216,7 +216,7 @@ class TestCodexCatalogSync(unittest.TestCase):
         )
         self.assertEqual(stats_rec["included"], 2)
         self.assertEqual(stats_rec["hidden_degraded"], 0)
-        self.assertEqual({e["slug"] for e in recovered}, {"gw-anthropic/claude-fable-5-2", "gw/flaky-model"})
+        self.assertEqual({e["slug"] for e in recovered}, {"gw/gpt-6.3-astra", "gw/flaky-model"})
 
 
 if __name__ == "__main__":

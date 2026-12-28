@@ -1830,6 +1830,58 @@ class TestMegaSessionTimeoutsAndQuorum(unittest.TestCase):
                 mcp_server.tool_ask_model({"role": "editor", "prompt": "p2", "timeout_s": 60, "detach_after_s": 230})
             self.assertEqual(seen_timeouts, [450, 60])
 
+    def test_v222_codex_wire_filter_and_doctor_checks(self) -> None:
+        sync_cat = _load("sync_codex_catalog_v222", "sync-codex-catalog.py")
+        doctor = _load("doctor_v222", "doctor.py")
+        raw = [
+            {"id": "codex-sale/gpt-6.3-astra"},
+            {"id": "quanteex-anthropic/claude-opus-5-6"},
+            {"id": "byesu-anthropic/claude-sonnet-5-6"},
+            {"id": "jetapi/qwen4-max"},
+        ]
+        entries, stats = sync_cat.build_catalog_entries(raw, {})
+        slugs = [e["slug"] for e in entries]
+        self.assertEqual(slugs, ["codex-sale/gpt-6.3-astra", "jetapi/qwen4-max"])
+        self.assertEqual(stats["skipped_incompatible_wire"], 2)
+
+        entries_all, stats_all = sync_cat.build_catalog_entries(raw, {}, include_anthropic=True)
+        self.assertEqual(len(entries_all), 4)
+        self.assertEqual(stats_all["skipped_incompatible_wire"], 0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            cfg = td / "config.json"
+            cfg.write_text(
+                json.dumps(
+                    {
+                        "providers": {
+                            "dead-local": {"network_config": {"base_url": "http://127.0.0.1:1"}},
+                            "remote-ok": {"network_config": {"base_url": "https://example.invalid"}},
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            w_prov = doctor.check_provider_reachability(str(cfg), timeout_s=0.2)
+            self.assertEqual(len(w_prov), 1)
+            self.assertIn("dead-local", w_prov[0])
+
+            codex_bad = td / "bad.toml"
+            codex_bad.write_text(
+                'model = "byesu-anthropic/claude-opus-5-6"\nwire_api = "responses"\n',
+                encoding="utf-8",
+            )
+            w_bad = doctor.check_codex_wire_compatibility(str(codex_bad))
+            self.assertEqual(len(w_bad), 1)
+            self.assertIn("max_output_tokens", w_bad[0])
+
+            codex_ok = td / "ok.toml"
+            codex_ok.write_text(
+                'model = "codex-sale/gpt-6.3-astra"\nwire_api = "responses"\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(doctor.check_codex_wire_compatibility(str(codex_ok)), [])
+
 
 if __name__ == "__main__":
     unittest.main()

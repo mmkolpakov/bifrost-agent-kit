@@ -2,6 +2,11 @@
 
 All notable changes to `bifrost-agent-kit` are documented in this file.
 
+## [2.2.2] - 2026-12-28
+
+- **Prevent Codex CLI `max_output_tokens` failures (`scripts/sync-codex-catalog.py`):** filter out Anthropic/Claude models by default (`_is_responses_wire_incompatible`) when generating `~/.codex/bifrost-catalog.json` because Codex CLI uses `wire_api="responses"` (pass `--include-anthropic` to opt in explicitly).
+- **Diagnostics for dead loopback providers & Codex wire mismatches (`scripts/doctor.py`):** `bifrost-doctor` now probes configured loopback provider `base_url` entries (e.g. dead `127.0.0.1:8080`) and warns if `~/.codex/config.toml` routes an Anthropic/Claude model through `wire_api="responses"`.
+
 ## [2.2.1] - 2026-12-27
 
 - **Eliminate `diverged@char=50` cache misses on `cache_prefix_files` (`scripts/bifrost-mcp-server.py`):**

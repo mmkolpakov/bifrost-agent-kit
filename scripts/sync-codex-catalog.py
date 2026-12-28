@@ -126,11 +126,19 @@ def _resolve_auto_compact_limit(cw: int, auto_compact_token_limit: int) -> int |
     return max(1, min(auto_compact_token_limit, cw))
 
 
+def _is_responses_wire_incompatible(provider: str, model_id: str) -> bool:
+    """Anthropic models/providers break on Codex CLI wire_api='responses' (max_output_tokens)."""
+    p = provider.lower()
+    m = model_id.lower()
+    return p == "anthropic" or p.endswith("-anthropic") or m.startswith("claude-")
+
+
 def build_catalog_entries(
     raw_models: list[dict[str, Any]],
     health_store: dict[str, Any],
     *,
     show_all: bool = False,
+    include_anthropic: bool = False,
     default_context_window: int = 0,
     effective_context_percent: int = 95,
     auto_compact_token_limit: int = -1,
@@ -141,7 +149,7 @@ def build_catalog_entries(
     now = time.time() if now_ts is None else now_ts
     entries_health = health_store.get("entries") or {}
     merged: list[dict[str, Any]] = []
-    stats = {"included": 0, "hidden_degraded": 0, "skipped_non_chat": 0}
+    stats = {"included": 0, "hidden_degraded": 0, "skipped_non_chat": 0, "skipped_incompatible_wire": 0}
 
     for idx, m in enumerate(sorted(raw_models, key=lambda x: str(x.get("id") or ""))):
         slug = str(m.get("id") or "").strip()
@@ -150,6 +158,9 @@ def build_catalog_entries(
         prov, model_id = slug.split("/", 1) if "/" in slug else ("", slug)
         if any(k in model_id.lower() for k in NON_CHAT_KEYWORDS):
             stats["skipped_non_chat"] += 1
+            continue
+        if not include_anthropic and _is_responses_wire_incompatible(prov, model_id):
+            stats["skipped_incompatible_wire"] += 1
             continue
 
         eff_status, detail = effective_status(entries_health.get(slug), now_ts=now)
@@ -367,6 +378,11 @@ def main() -> int:
         action="store_true",
         help="Restart running Codex/ChatGPT Desktop app and its codex app-server child to reload the catalog.",
     )
+    parser.add_argument(
+        "--include-anthropic",
+        action="store_true",
+        help="Include Anthropic/Claude models in Codex catalog (off by default: Codex wire_api='responses' breaks on Anthropic max_output_tokens).",
+    )
     parser.add_argument("--timeout", type=int, default=15, help="HTTP timeout in seconds.")
     args = parser.parse_args()
     if args.default_context_window < 0:
@@ -429,6 +445,7 @@ def main() -> int:
         raw_models,
         health_store,
         show_all=args.show_all,
+        include_anthropic=args.include_anthropic,
         default_context_window=args.default_context_window,
         effective_context_percent=args.effective_context_percent,
         auto_compact_token_limit=args.auto_compact_token_limit,
