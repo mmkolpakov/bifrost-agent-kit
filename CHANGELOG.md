@@ -2,6 +2,14 @@
 
 All notable changes to `bifrost-agent-kit` are documented in this file.
 
+## [2.3.0] - 2026-12-29
+
+### Removed
+- **Deprecated `run_codex_task` MCP tool (`bifrost-mcp-server.py`, `SERVER_VERSION = "2.3.0"`):** removed the `run_codex_task` tool definition, handler, `CODEX_BIN`/`CODEX_DIR` helpers, and `subprocess`/`shutil` imports (deprecated since `v1.12.0`). `bifrost-mcp-server` no longer spawns external processes; invoke native harness subagents or `codex exec` directly.
+
+### Changed
+- **Install & docs hygiene:** removed the outdated `@maximhq/bifrost@1.6.3` version pin from `install.sh`, documented `poll_job` in `skills/model-council/SKILL.md`, added the Codex `wire_api = "responses"` troubleshooting entry, and aligned `CONTRIBUTING.md`.
+
 ## [2.2.4] - 2026-12-29
 
 ### Fixed

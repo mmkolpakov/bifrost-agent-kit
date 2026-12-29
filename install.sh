@@ -117,7 +117,7 @@ cat <<EOF
 Installed bifrost-agent-kit to $BIN_DIR and $BIFROST_DIR.
 
 Next steps:
-  1. Install tested Bifrost release if not already present:  npm i -g @maximhq/bifrost@1.6.3
+  1. Install Bifrost if not already present:  npm i -g @maximhq/bifrost
   2. Put provider keys in $BIFROST_DIR/providers.d/*.env (chmod 600)
      and edit $BIFROST_DIR/config.json (see presets/ and examples/providers/).
   3. Enable gateway:   systemctl --user enable --now bifrost.service

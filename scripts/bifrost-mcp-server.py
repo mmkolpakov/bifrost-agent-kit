@@ -14,12 +14,10 @@ import json
 import math
 import os
 import re
-import shutil
 import sqlite3
 import socket
 import ssl
 import statistics
-import subprocess
 import sys
 import threading
 import time
@@ -65,10 +63,6 @@ _DEFAULT_BIFROST_ROLES_PATH = BIFROST_ROLES_PATH
 BIFROST_HEALTH_PATH = os.path.expanduser(
     os.environ.get("BIFROST_HEALTH_PATH", "~/.cache/bifrost/health.json")
 )
-CODEX_CONFIG_PATH = os.path.expanduser(
-    os.environ.get("CODEX_CONFIG_PATH", "~/.codex/config.toml")
-)
-CODEX_DIR = os.path.dirname(CODEX_CONFIG_PATH)
 MIN_MAX_TOKENS = 256
 MAX_MAX_TOKENS = 131072
 DEFAULT_TIMEOUT_S = 300
@@ -143,29 +137,6 @@ BREAKER_COOLDOWNS = (60, 180, 300)
 MAX_IMAGES_PER_CALL = 8
 MAX_IMAGE_BYTES = 10 * 1024 * 1024
 MAX_TOTAL_IMAGE_BYTES = 25 * 1024 * 1024
-def _default_codex_bin() -> str:
-    explicit = os.environ.get("CODEX_BIN", "").strip()
-    if explicit:
-        return os.path.expanduser(explicit)
-    for env_key in ("BIFROST_BIN_DIR", "AGENT_BIN_DIR"):
-        bdir = os.environ.get(env_key, "").strip()
-        if bdir:
-            cand = os.path.join(os.path.expanduser(bdir), "codex")
-            if os.path.isfile(cand) and os.access(cand, os.X_OK):
-                return cand
-    for pref_key in ("BIFROST_PREFIX", "PREFIX"):
-        pref = os.environ.get(pref_key, "").strip()
-        if pref:
-            cand = os.path.join(os.path.expanduser(pref), "bin", "codex")
-            if os.path.isfile(cand) and os.access(cand, os.X_OK):
-                return cand
-    found = shutil.which("codex")
-    if found:
-        return found
-    return os.path.expanduser("~/.local/bin/codex")
-
-
-CODEX_BIN = _default_codex_bin()
 
 ANTHROPIC_PROVIDERS = {
     x.strip().lower()
@@ -179,7 +150,7 @@ CHAT_PROVIDERS = {
 }
 
 SERVER_NAME = "bifrost-models"
-SERVER_VERSION = "2.2.1"
+SERVER_VERSION = "2.3.0"
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
 DEFAULT_DETACH_AFTER_S = 230.0
 MAX_DETACH_AFTER_S = 290.0
@@ -457,7 +428,7 @@ DEFAULT_SERVER_INSTRUCTIONS = (
     "compare_models (by models or roles; supports 'cache_prefix' and 'thread_id') for parallel second opinions, "
     "SSE streaming is enabled by default for long-running calls, and compare_models is preferred "
     "over separate ask_model calls when an MCP host serializes parallel calls, "
-    "run_codex_task to delegate coding tasks to local Codex CLI, and "
+    "poll_job to inspect or wait on detached long-running jobs, and "
     "bifrost_status to inspect gateway health, roles, budgets, and recent usage."
 )
 
@@ -788,24 +759,6 @@ TOOLS: list[dict[str, Any]] = [
                     "minimum": 1,
                     "description": "Minimum successful responses required for quorum_met=true (defaults to all requested targets, fail-closed).",
                 },
-            },
-            "required": ["prompt"],
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "run_codex_task",
-        "description": "Delegate a coding or review task to local Codex CLI (`codex exec`) routed through Bifrost with loopback NO_PROXY.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "prompt": {"type": "string"},
-                "model": {"type": "string", "description": "Model slug (<provider>/<model>), optional if 'role' is set."},
-                "role": {"type": "string", "description": "Abstract role name from ~/.config/bifrost/roles.json."},
-                "workdir": {"type": "string"},
-                "sandbox": {"type": "string", "enum": ["read-only", "workspace-write"], "default": "read-only"},
-                "reasoning_effort": {"type": "string", "enum": ["low", "medium", "high", "xhigh", "max"]},
-                "timeout_s": {"type": "integer", "default": DEFAULT_TIMEOUT_S},
             },
             "required": ["prompt"],
             "additionalProperties": False,
@@ -3002,53 +2955,6 @@ def tool_compare_models(args: dict[str, Any]) -> str:
     )
 
 
-def tool_run_codex_task(args: dict[str, Any]) -> str:
-    _log("[deprecated] run_codex_task is deprecated in v1.12.0; invoke native harness subagents or `codex exec` directly.")
-    prompt = str(args.get("prompt") or "")
-    if not prompt:
-        raise ValueError("Missing required parameter: prompt")
-    model, effort, used_role = _resolve_target(args.get("model"), args.get("role"), args.get("reasoning_effort"))
-    workdir = os.path.expanduser(str(args.get("workdir") or os.getcwd()))
-    sandbox = str(args.get("sandbox") or "read-only")
-    if sandbox not in ("read-only", "workspace-write"):
-        raise ValueError("sandbox must be 'read-only' or 'workspace-write'")
-    timeout_s = int(args.get("timeout_s") or DEFAULT_TIMEOUT_S)
-    if not os.path.isfile(CODEX_BIN) or not os.access(CODEX_BIN, os.X_OK):
-        raise FileNotFoundError(f"Codex executable not found: {CODEX_BIN}")
-
-    profile_path = os.path.join(CODEX_DIR, f"{used_role}.config.toml") if used_role else ""
-    if used_role and os.path.isfile(profile_path):
-        cmd = [CODEX_BIN, "exec", "-p", used_role, "-s", sandbox, "-C", workdir, "--skip-git-repo-check"]
-        if args.get("reasoning_effort"):
-            cmd.extend(["-c", f'model_reasoning_effort="{effort}"'])
-    else:
-        cmd = [CODEX_BIN, "exec", "-m", model, "-s", sandbox, "-C", workdir, "--skip-git-repo-check"]
-        if effort:
-            cmd.extend(["-c", f'model_reasoning_effort="{effort}"'])
-    cmd.append(prompt)
-
-    env = os.environ.copy()
-    for k in ("NO_PROXY", "no_proxy"):
-        items = [x.strip() for x in env.get(k, "").split(",") if x.strip()]
-        for h in ("127.0.0.1", "localhost", "::1"):
-            if h not in items:
-                items.append(h)
-        env[k] = ",".join(items)
-
-    t0 = time.monotonic()
-    try:
-        proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=timeout_s, stdin=subprocess.DEVNULL)
-    except subprocess.TimeoutExpired as exc:
-        return f"Codex timed out after {timeout_s}s.\nstderr: {(exc.stderr or '')[:2000]}"
-    ms = int((time.monotonic() - t0) * 1000)
-    parts = [f"exit_code={proc.returncode} | model={model} | sandbox={sandbox} | {ms}ms"]
-    if proc.stdout.strip():
-        parts.append(proc.stdout.strip())
-    if proc.stderr.strip() and (proc.returncode != 0 or not proc.stdout.strip()):
-        parts.append(f"[stderr]\n{proc.stderr.strip()[:4000]}")
-    return "\n\n".join(parts)
-
-
 def _parse_tool_call_names(raw: Any) -> list[str]:
     if not raw or not isinstance(raw, str):
         return []
@@ -3217,7 +3123,6 @@ TOOL_HANDLERS = {
     "ask_model": tool_ask_model,
     "compare_models": tool_compare_models,
     "poll_job": tool_poll_job,
-    "run_codex_task": tool_run_codex_task,
     "bifrost_status": tool_bifrost_status,
 }
 

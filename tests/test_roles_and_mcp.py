@@ -967,30 +967,13 @@ class TestMcpObservabilityAndCircuitBreaker(unittest.TestCase):
             self.assertIn('[mcp_servers.chrome-devtools]\nenabled = false', rendered)
             self.assertIn('[mcp_servers."corp.internal"]\nenabled = false', rendered)
 
-            # Sync profile file and verify tool_run_codex_task invokes `codex exec -p worker`
+            # Sync profile file and verify standalone file exists + run_codex_task stays removed
             sync_roles.sync_profile_files(roles, root)
-            fake_bin = root / "codex"
-            fake_bin.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
-            fake_bin.chmod(0o755)
-            fake_proc = mock.Mock(returncode=0, stdout="done", stderr="")
-            with (
-                mock.patch.object(mcp_server, "BIFROST_ROLES_PATH", str(rp)),
-                mock.patch.object(mcp_server, "CODEX_DIR", str(root)),
-                mock.patch.object(mcp_server, "CODEX_BIN", str(fake_bin)),
-                mock.patch.object(mcp_server.subprocess, "run", return_value=fake_proc) as mrun,
-            ):
-                res = mcp_server.tool_run_codex_task({"role": "worker", "prompt": "fix bug", "workdir": str(root)})
-                self.assertIn("exit_code=0", res)
-                cmd = mrun.call_args.args[0]
-                self.assertIn("-p", cmd)
-                self.assertIn("worker", cmd)
-                self.assertNotIn("-m", cmd)
-                # Explicit reasoning_effort override still forwards -c
-                mcp_server.tool_run_codex_task(
-                    {"role": "worker", "prompt": "fix bug", "workdir": str(root), "reasoning_effort": "low"}
-                )
-                cmd2 = mrun.call_args.args[0]
-                self.assertIn('model_reasoning_effort="low"', cmd2)
+            prof_file = root / "worker.config.toml"
+            self.assertTrue(prof_file.is_file())
+            self.assertIn('[mcp_servers.exa]\nenabled = false', prof_file.read_text(encoding="utf-8"))
+            self.assertNotIn("run_codex_task", mcp_server.TOOL_HANDLERS)
+            self.assertNotIn("run_codex_task", {t["name"] for t in mcp_server.TOOLS})
 
     def test_runtime_circuit_breaker_skips_degraded_primary_respects_pinning_and_all_degraded(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
