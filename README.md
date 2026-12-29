@@ -76,6 +76,7 @@ Merge the per-client snippets directly, or use an OSS cross-agent setup tool suc
 | Codex CLI / Desktop | Merge [clients/codex/config.snippet.toml](clients/codex/config.snippet.toml), run `bifrost-sync-codex-catalog`, and install `NO_PROXY` wrappers if needed ([clients/codex/README.md](clients/codex/README.md)) |
 | Claude Code | Merge [clients/claude-code/settings.example.json](clients/claude-code/settings.example.json) into `~/.claude/settings.json` |
 | Qwen Code CLI | Merge [clients/qwen-code/settings.example.json](clients/qwen-code/settings.example.json) into `~/.qwen/settings.json` ([clients/qwen-code/README.md](clients/qwen-code/README.md)) |
+| OpenCode / OpenChamber | Adapt [clients/opencode/opencode.example.json](clients/opencode/opencode.example.json) into `~/.config/opencode/opencode.json` and run `sync-ai-policy` for global `~/.config/opencode/AGENTS.md` ([clients/opencode/README.md](clients/opencode/README.md)) |
 | Antigravity / MCP clients | Merge [clients/antigravity/mcp_config.example.json](clients/antigravity/mcp_config.example.json) and replace `$HOME` with your absolute home path |
 
 ## Repository layout
@@ -86,7 +87,7 @@ Merge the per-client snippets directly, or use an OSS cross-agent setup tool suc
 | `presets/` | Vendor-neutral protocol templates, domain MCP presets (`presets/mcp/`), and review guardrail preset |
 | `examples/` | Generic and named provider templates, replaceable gateway configs (`examples/gateways/`), workstation policy profile, starter policy, `roles.json`, Promptfoo evals, and MCP/sleep-loop recipes (`examples/recipes/sleep-loop-worker.sh`) |
 | `skills/` | Portable `agentskills.io` skill (`skills/model-council/SKILL.md`) for multi-family council & prompt-cache discipline |
-| `clients/` | Per-client configuration snippets and wrappers (`codex`, `claude-code`, `qwen-code`, `antigravity`) |
+| `clients/` | Per-client configuration snippets and wrappers (`codex`, `claude-code`, `qwen-code`, `opencode`, `antigravity`) |
 | `scripts/` | Stdlib Python tools (`bifrost-mcp-server`, `bifrost-mcp-http`, `oauth-token-broker`, `probe-models`, `sync-codex-catalog`, `sync-roles`, `sync-ai-policy`, `doctor`) |
 | `systemd/` | User service and catalog sync timer templates |
 | `tests/` | Synthetic unittest suite (`python3 -W error -m unittest`) |

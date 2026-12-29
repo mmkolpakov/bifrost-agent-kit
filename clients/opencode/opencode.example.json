@@ -1,0 +1,84 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "model": "bifrost-anthropic/anthropic-primary/replace-with-claude-model",
+  "small_model": "bifrost-openai/openai-primary/replace-with-fast-model",
+  "compaction": {
+    "auto": true,
+    "background": true,
+    "keep": {
+      "tokens": 15000
+    },
+    "buffer": "20%"
+  },
+  "provider": {
+    "bifrost-anthropic": {
+      "npm": "@ai-sdk/anthropic",
+      "name": "Bifrost Anthropic",
+      "options": {
+        "baseURL": "http://127.0.0.1:8088/anthropic/v1",
+        "apiKey": "local-bifrost"
+      },
+      "models": {
+        "anthropic-primary/replace-with-claude-model": {
+          "name": "Claude (via Bifrost)",
+          "limit": {
+            "context": 1000000,
+            "input": 872000,
+            "output": 128000
+          },
+          "modalities": {
+            "input": ["text", "image", "pdf"],
+            "output": ["text"]
+          }
+        }
+      }
+    },
+    "bifrost-openai": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Bifrost OpenAI-Compatible",
+      "options": {
+        "baseURL": "http://127.0.0.1:8088/openai/v1",
+        "apiKey": "local-bifrost"
+      },
+      "models": {
+        "openai-primary/replace-with-model-id": {
+          "name": "OpenAI-Compatible Model (via Bifrost)",
+          "limit": {
+            "context": 1000000,
+            "input": 872000,
+            "output": 128000
+          },
+          "modalities": {
+            "input": ["text", "image"],
+            "output": ["text"]
+          }
+        },
+        "openai-primary/replace-with-fast-model": {
+          "name": "Fast Utility Model (via Bifrost)",
+          "limit": {
+            "context": 1000000,
+            "input": 868928,
+            "output": 131072
+          },
+          "modalities": {
+            "input": ["text", "image"],
+            "output": ["text"]
+          }
+        }
+      }
+    }
+  },
+  "mcp": {
+    "bifrost-models": {
+      "type": "local",
+      "command": [
+        "$HOME/.local/bin/bifrost-mcp-server"
+      ],
+      "enabled": true,
+      "environment": {
+        "NO_PROXY": "127.0.0.1,localhost,::1",
+        "no_proxy": "127.0.0.1,localhost,::1"
+      }
+    }
+  }
+}

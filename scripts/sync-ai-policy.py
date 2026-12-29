@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Sync SSOT AI policy and skills guardrail to Antigravity, Codex, Claude Code, Qwen Code, and GigaCode."""
+"""Sync SSOT AI policy and skills guardrail to Antigravity, Codex, Claude Code, OpenCode, Qwen Code, and GigaCode."""
 
 from __future__ import annotations
 
@@ -80,6 +80,10 @@ def _optional_client_md_targets(home: str | None = None) -> list[str]:
         d = os.path.join(h, rel_dir)
         if os.path.isdir(d):
             out.append(os.path.join(d, md_name))
+    xdg_cfg = os.path.join(h, ".config") if home else (os.environ.get("XDG_CONFIG_HOME") or os.path.join(h, ".config"))
+    opencode_dir = os.path.join(xdg_cfg, "opencode")
+    if os.path.isdir(opencode_dir):
+        out.append(os.path.join(opencode_dir, "AGENTS.md"))
     return out
 
 

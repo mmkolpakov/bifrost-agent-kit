@@ -2,6 +2,12 @@
 
 All notable changes to `bifrost-agent-kit` are documented in this file.
 
+## [2.3.2] - 2026-12-29
+
+### Added
+- **OpenCode / OpenChamber policy sync (`scripts/sync-ai-policy.py`):** `_optional_client_md_targets()` now syncs the SSOT policy and skills guardrail into `$XDG_CONFIG_HOME/opencode/AGENTS.md` (`~/.config/opencode/AGENTS.md`) whenever the OpenCode config directory exists.
+- **OpenCode v2 client template (`clients/opencode/`):** added vendor-neutral `opencode.example.json` (OpenCode v2 `compaction`, full `limit.{context,input,output}`, explicit `modalities`, `bifrost-models` MCP) and concise setup notes in `clients/opencode/README.md`.
+
 ## [2.3.1] - 2026-12-29
 
 ### Added

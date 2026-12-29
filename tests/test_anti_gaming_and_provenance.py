@@ -386,6 +386,17 @@ class TestAntiGamingAndProvenance(unittest.TestCase):
             )
             self.assertEqual(rc_chk, 0, drifted)
 
+            # 3b) OpenCode optional global AGENTS.md discovery (only when .config/opencode exists) + valid template
+            oc_home = td / "oc_home"
+            oc_home.mkdir()
+            self.assertEqual(sp._optional_client_md_targets(str(oc_home)), [])
+            (oc_home / ".config" / "opencode").mkdir(parents=True)
+            oc_targets = sp._optional_client_md_targets(str(oc_home))
+            self.assertEqual(oc_targets, [str(oc_home / ".config" / "opencode" / "AGENTS.md")])
+            oc_tpl = json.loads((REPO_ROOT / "clients" / "opencode" / "opencode.example.json").read_text(encoding="utf-8"))
+            self.assertIn("compaction", oc_tpl)
+            self.assertIn("bifrost-models", oc_tpl.get("mcp", {}))
+
             # 4) Disprover regressions:
             # 4a) Missing guardrail fragment & invalid explicit workstation fail closed
             bad_ws = td / "bad_ws.json"
