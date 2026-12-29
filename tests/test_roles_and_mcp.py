@@ -1898,6 +1898,15 @@ class TestMegaSessionTimeoutsAndQuorum(unittest.TestCase):
                 encoding="utf-8",
             )
             self.assertEqual(doctor.check_codex_wire_compatibility(str(codex_chat_ok)), [])
+            # Explicitly exercise the Python 3.10 fallback parser on all Python versions
+            self.assertEqual(
+                doctor._parse_codex_wire_fallback(codex_chat_ok.read_text(encoding="utf-8")),
+                ("byesu-anthropic/claude-opus-5-6", "chat"),
+            )
+            self.assertEqual(
+                doctor._parse_codex_wire_fallback(codex_default_wire.read_text(encoding="utf-8")),
+                ("byesu-anthropic/claude-opus-5-6", "responses"),
+            )
 
             codex_ok = td / "ok.toml"
             codex_ok.write_text(

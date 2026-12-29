@@ -2,6 +2,11 @@
 
 All notable changes to `bifrost-agent-kit` are documented in this file.
 
+## [2.2.4] - 2026-12-29
+
+### Fixed
+- **Python 3.10 fallback in `scripts/doctor.py`:** `check_codex_wire_compatibility` now parses `[model_providers.<name>].wire_api` in its stdlib-only Python 3.10 fallback (`_parse_codex_wire_fallback`), matching Python 3.11+ `tomllib` behavior across all CI matrix versions (3.10–3.13).
+
 ## [2.2.3] - 2026-12-29
 
 - **PEP 621 packaging fix (`pyproject.toml`):** removed invalid `url` key from `project.authors` so `uv tool install` / `pip install` builds cleanly with modern `setuptools`.

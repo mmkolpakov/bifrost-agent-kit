@@ -105,6 +105,38 @@ def _is_anthropic_model_ref(model: str) -> bool:
     )
 
 
+def _parse_codex_wire_fallback(text: str) -> tuple[str, str]:
+    """Minimal Python 3.10 TOML scanner for top-level model/model_provider and [model_providers.<name>].wire_api."""
+    section = ""
+    top_model = ""
+    top_provider = ""
+    top_wire = ""
+    provider_wires: dict[str, str] = {}
+    for raw_line in text.splitlines():
+        line = raw_line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        if line.startswith("[") and line.endswith("]") and not line.startswith("[["):
+            section = line[1:-1].strip()
+            continue
+        m_kv = re.match(r"""^([A-Za-z0-9_-]+)\s*=\s*["']([^"']*)["']""", line)
+        if not m_kv:
+            continue
+        k, v = m_kv.group(1), m_kv.group(2).strip()
+        if not section:
+            if k == "model":
+                top_model = v
+            elif k == "model_provider":
+                top_provider = v
+            elif k == "wire_api":
+                top_wire = v.lower()
+        elif k == "wire_api" and section.startswith("model_providers."):
+            pname = section[len("model_providers."):].strip().strip('"').strip("'")
+            provider_wires[pname] = v.lower()
+    effective_wire = provider_wires.get(top_provider, top_wire) or "responses"
+    return top_model, effective_wire
+
+
 def check_codex_wire_compatibility(codex_config_path: str) -> list[str]:
     """Warn if ~/.codex/config.toml routes an Anthropic/Claude default model via wire_api='responses'."""
     warnings: list[str] = []
@@ -116,9 +148,10 @@ def check_codex_wire_compatibility(codex_config_path: str) -> list[str]:
     except Exception:
         return warnings
 
+    text = raw_bytes.decode("utf-8", errors="replace")
     try:
         import tomllib  # Python 3.11+ stdlib
-        doc = tomllib.loads(raw_bytes.decode("utf-8", errors="replace"))
+        doc = tomllib.loads(text)
     except ImportError:
         doc = None
     except Exception as exc:
@@ -136,23 +169,16 @@ def check_codex_wire_compatibility(codex_config_path: str) -> list[str]:
             wire = str(providers[prov_name].get("wire_api") or wire).strip().lower()
         # Codex CLI defaults to wire_api="responses" when unset
         effective_wire = wire or "responses"
-        if effective_wire == "responses":
-            warnings.append(
-                f"{codex_config_path} routes Anthropic model '{mod}' via wire_api='responses' "
-                "(causes max_output_tokens failures; switch default model to an OpenAI-wire model)"
-            )
-        return warnings
+    else:
+        mod, effective_wire = _parse_codex_wire_fallback(text)
+        if not mod or not _is_anthropic_model_ref(mod):
+            return warnings
 
-    # Python 3.10 fallback (top-level keys only, before first [table])
-    top = raw_bytes.decode("utf-8", errors="replace").split("\n[", 1)[0]
-    m_model = re.search(r"""^\s*model\s*=\s*["']([^"']+)["']""", top, re.M)
-    if m_model and _is_anthropic_model_ref(m_model.group(1)):
-        m_wire = re.search(r"""^\s*wire_api\s*=\s*["']([^"']+)["']""", top, re.M)
-        if not m_wire or m_wire.group(1).strip().lower() == "responses":
-            warnings.append(
-                f"{codex_config_path} routes Anthropic model '{m_model.group(1).strip()}' via wire_api='responses' "
-                "(causes max_output_tokens failures; switch default model to an OpenAI-wire model)"
-            )
+    if effective_wire == "responses":
+        warnings.append(
+            f"{codex_config_path} routes Anthropic model '{mod}' via wire_api='responses' "
+            "(causes max_output_tokens failures; switch default model to an OpenAI-wire model)"
+        )
     return warnings
 
 
