@@ -2,6 +2,13 @@
 
 All notable changes to `bifrost-agent-kit` are documented in this file.
 
+## [2.4.1] - 2026-12-29
+
+### Changed
+- **OpenCode / OpenChamber template & MCP preset parity:**
+  - Added the `bifrost-openai-responses` (`@ai-sdk/openai`) provider block to `clients/opencode/opencode.example.json` so GPT models use native OpenAI Responses API alongside `bifrost-anthropic` and `bifrost-openai`.
+  - Updated `presets/mcp/README.md` to cover OpenCode (`~/.config/opencode/opencode.json`) and on-demand toggling for domain MCP servers (e.g. `lean-math`).
+
 ## [2.4.0] - 2026-12-29
 
 ### Changed

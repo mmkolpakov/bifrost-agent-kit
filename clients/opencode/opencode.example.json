@@ -66,6 +66,28 @@
           }
         }
       }
+    },
+    "bifrost-openai-responses": {
+      "npm": "@ai-sdk/openai",
+      "name": "Bifrost OpenAI Responses (GPT)",
+      "options": {
+        "baseURL": "http://127.0.0.1:8088/openai/v1",
+        "apiKey": "local-bifrost"
+      },
+      "models": {
+        "openai-primary/replace-with-gpt-model": {
+          "name": "GPT Model (via Bifrost Responses API)",
+          "limit": {
+            "context": 1000000,
+            "input": 872000,
+            "output": 128000
+          },
+          "modalities": {
+            "input": ["text", "image"],
+            "output": ["text"]
+          }
+        }
+      }
     }
   },
   "mcp": {
