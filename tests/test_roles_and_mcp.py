@@ -1898,6 +1898,75 @@ class TestMegaSessionTimeoutsAndQuorum(unittest.TestCase):
             )
             self.assertEqual(doctor.check_codex_wire_compatibility(str(codex_ok)), [])
 
+            # v2.3.1: missing model_catalog_json flagged even for OpenAI default model (both tomllib & 3.10 fallback)
+            codex_missing_cat = td / "missing_cat.toml"
+            codex_missing_cat.write_text(
+                'model = "codex-sale/gpt-6.3-astra"\n'
+                'model_catalog_json = "does-not-exist.json"\n',
+                encoding="utf-8",
+            )
+            cat_warns = doctor.check_codex_config(str(codex_missing_cat))
+            self.assertEqual(len(cat_warns), 1)
+            self.assertIn("model_catalog_json", cat_warns[0])
+            self.assertEqual(
+                doctor._parse_codex_fallback(codex_missing_cat.read_text(encoding="utf-8"))[2],
+                "does-not-exist.json",
+            )
+
+            # v2.3.1: client gateway config check (Claude strict JSON + NO_PROXY + loopback port; OpenCode JSONC-safe)
+            dead_port = 1
+            fake_home = td / "home"
+            (fake_home / ".claude").mkdir(parents=True)
+            (fake_home / ".config" / "opencode").mkdir(parents=True)
+            (fake_home / ".claude" / "settings.json").write_text(
+                json.dumps({
+                    "env": {
+                        "ANTHROPIC_BASE_URL": f"http://127.0.0.1:{dead_port}/anthropic",
+                        "HTTP_PROXY": "http://proxy.corp:3128",
+                        "NO_PROXY": "localhost",
+                    }
+                }),
+                encoding="utf-8",
+            )
+            # OpenCode JSONC with comments must NOT emit a false-positive JSON error
+            (fake_home / ".config" / "opencode" / "opencode.json").write_text(
+                '// JSONC comment\n{"provider": {"bifrost": {"options": {"baseURL": "http://127.0.0.1:8088/openai/v1"}}}}\n',
+                encoding="utf-8",
+            )
+            gw_warns = doctor.check_client_gateway_configs(str(fake_home), timeout_s=0.2, env_override={})
+            self.assertTrue(any("NO_PROXY" in w and "127.0.0.1" in w for w in gw_warns))
+            self.assertTrue(any("unreachable" in w and str(dead_port) in w for w in gw_warns))
+            self.assertFalse(any("opencode.json" in w and "invalid JSON" in w for w in gw_warns))
+
+            # v2.3.1: recent 401/402/403 auth/billing errors in logs.db (even n=1, skipping cancelled/502 & old schemas)
+            import sqlite3
+            db_path = td / "logs.db"
+            with sqlite3.connect(str(db_path)) as conn:
+                conn.execute(
+                    "CREATE TABLE logs (timestamp TEXT, provider TEXT, status TEXT, error_details TEXT)"
+                )
+                conn.execute(
+                    "INSERT INTO logs VALUES (datetime('now', '-10 minutes'), 'byesu', 'error', ?)",
+                    (json.dumps({"status_code": 402, "error": {"message": "insufficient balance"}}),),
+                )
+                conn.execute(
+                    "INSERT INTO logs VALUES (datetime('now', '-10 minutes'), 'jetapi', 'error', ?)",
+                    (json.dumps({"status_code": 502}),),
+                )
+                conn.execute(
+                    "INSERT INTO logs VALUES (datetime('now', '-10 minutes'), 'quanteex', 'cancelled', ?)",
+                    (json.dumps({"status_code": 401}),),
+                )
+            auth_warns = doctor.check_recent_auth_billing_errors(str(db_path), hours=24)
+            self.assertEqual(len(auth_warns), 1)
+            self.assertIn("byesu HTTP 402 x1", auth_warns[0])
+
+            # Missing error_details/status_code column silently skips without crashing
+            old_db = td / "old_logs.db"
+            with sqlite3.connect(str(old_db)) as conn:
+                conn.execute("CREATE TABLE logs (timestamp TEXT, provider TEXT, status TEXT)")
+            self.assertEqual(doctor.check_recent_auth_billing_errors(str(old_db), hours=24), [])
+
 
 if __name__ == "__main__":
     unittest.main()

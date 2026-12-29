@@ -2,6 +2,14 @@
 
 All notable changes to `bifrost-agent-kit` are documented in this file.
 
+## [2.3.1] - 2026-12-29
+
+### Added
+- **Actionable workstation diagnostics in `bifrost-doctor` (`scripts/doctor.py`):**
+  - `check_codex_config` (aliased as `check_codex_wire_compatibility`) now also warns when `model_catalog_json` points to a missing file (before the Anthropic model early-return and in the Python 3.10 fallback).
+  - `check_client_gateway_configs` validates `~/.claude/settings.json` (strict JSON) and `~/.config/opencode/opencode.json` (JSONC-tolerant) loopback gateway URLs, probing explicit loopback ports (`0.5s` timeout, max 4 probes) and flagging missing `NO_PROXY` entries when proxy env vars are active.
+  - `check_recent_auth_billing_errors` inspects Bifrost `logs.db` (`PRAGMA table_info(logs)` guarded) for HTTP `401`/`402`/`403` errors in the last 24h even below SLO `min_samples`, surfacing dead keys or exhausted balances immediately.
+
 ## [2.3.0] - 2026-12-29
 
 ### Removed

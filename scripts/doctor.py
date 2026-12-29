@@ -105,12 +105,13 @@ def _is_anthropic_model_ref(model: str) -> bool:
     )
 
 
-def _parse_codex_wire_fallback(text: str) -> tuple[str, str]:
-    """Minimal Python 3.10 TOML scanner for top-level model/model_provider and [model_providers.<name>].wire_api."""
+def _parse_codex_fallback(text: str) -> tuple[str, str, str]:
+    """Minimal Python 3.10 TOML scanner for top-level model/model_provider/model_catalog_json and [model_providers.<name>].wire_api."""
     section = ""
     top_model = ""
     top_provider = ""
     top_wire = ""
+    top_catalog = ""
     provider_wires: dict[str, str] = {}
     for raw_line in text.splitlines():
         line = raw_line.split("#", 1)[0].strip()
@@ -130,15 +131,23 @@ def _parse_codex_wire_fallback(text: str) -> tuple[str, str]:
                 top_provider = v
             elif k == "wire_api":
                 top_wire = v.lower()
+            elif k == "model_catalog_json":
+                top_catalog = v
         elif k == "wire_api" and section.startswith("model_providers."):
             pname = section[len("model_providers."):].strip().strip('"').strip("'")
             provider_wires[pname] = v.lower()
     effective_wire = provider_wires.get(top_provider, top_wire) or "responses"
-    return top_model, effective_wire
+    return top_model, effective_wire, top_catalog
 
 
-def check_codex_wire_compatibility(codex_config_path: str) -> list[str]:
-    """Warn if ~/.codex/config.toml routes an Anthropic/Claude default model via wire_api='responses'."""
+def _parse_codex_wire_fallback(text: str) -> tuple[str, str]:
+    """Backward-compatible 2-tuple wrapper returning (model, effective_wire)."""
+    mod, wire, _cat = _parse_codex_fallback(text)
+    return mod, wire
+
+
+def check_codex_config(codex_config_path: str) -> list[str]:
+    """Check ~/.codex/config.toml for missing model_catalog_json and Anthropic-over-responses misrouting."""
     warnings: list[str] = []
     if not os.path.isfile(codex_config_path):
         return warnings
@@ -160,8 +169,7 @@ def check_codex_wire_compatibility(codex_config_path: str) -> list[str]:
 
     if isinstance(doc, dict):
         mod = str(doc.get("model") or "").strip()
-        if not mod or not _is_anthropic_model_ref(mod):
-            return warnings
+        catalog_raw = str(doc.get("model_catalog_json") or "").strip()
         prov_name = str(doc.get("model_provider") or "").strip()
         providers = doc.get("model_providers")
         wire = str(doc.get("wire_api") or "").strip().lower()
@@ -170,16 +178,188 @@ def check_codex_wire_compatibility(codex_config_path: str) -> list[str]:
         # Codex CLI defaults to wire_api="responses" when unset
         effective_wire = wire or "responses"
     else:
-        mod, effective_wire = _parse_codex_wire_fallback(text)
-        if not mod or not _is_anthropic_model_ref(mod):
-            return warnings
+        mod, effective_wire, catalog_raw = _parse_codex_fallback(text)
 
-    if effective_wire == "responses":
+    if catalog_raw:
+        expanded = os.path.expandvars(os.path.expanduser(catalog_raw))
+        cat_path = expanded if os.path.isabs(expanded) else os.path.join(os.path.dirname(os.path.abspath(codex_config_path)), expanded)
+        if not os.path.isfile(cat_path):
+            warnings.append(
+                f"{codex_config_path} points model_catalog_json to missing file '{cat_path}' "
+                "(run `bifrost-sync-codex-catalog`)"
+            )
+
+    if mod and _is_anthropic_model_ref(mod) and effective_wire == "responses":
         warnings.append(
             f"{codex_config_path} routes Anthropic model '{mod}' via wire_api='responses' "
             "(causes max_output_tokens failures; switch default model to an OpenAI-wire model)"
         )
     return warnings
+
+
+check_codex_wire_compatibility = check_codex_config
+
+
+def _no_proxy_covers_host(no_proxy_raw: str, host: str) -> bool:
+    target = host.strip().lower().strip("[]")
+    for raw_tok in (no_proxy_raw or "").split(","):
+        tok = raw_tok.strip().lower()
+        if not tok:
+            continue
+        if tok == "*":
+            return True
+        if tok.startswith("["):
+            tok_host = tok[1:].split("]", 1)[0]
+        elif tok.count(":") == 1:
+            tok_host = tok.split(":", 1)[0]
+        else:
+            tok_host = tok
+        if tok_host == target:
+            return True
+    return False
+
+
+def check_client_gateway_configs(
+    home: str | None = None,
+    *,
+    timeout_s: float = 0.5,
+    env_override: dict[str, str] | None = None,
+) -> list[str]:
+    """Validate Claude Code (strict JSON) and OpenCode (JSONC-tolerant) loopback gateway URLs and NO_PROXY."""
+    base = os.path.expanduser(home or "~")
+    ambient = dict(os.environ if env_override is None else env_override)
+    warnings: list[str] = []
+    targets: list[tuple[str, str, dict[str, str]]] = []  # (label, url, merged_env)
+
+    claude_path = os.path.join(base, ".claude", "settings.json")
+    if os.path.isfile(claude_path):
+        try:
+            with open(claude_path, encoding="utf-8") as fh:
+                doc = json.load(fh)
+        except json.JSONDecodeError as exc:
+            warnings.append(f"{claude_path} contains invalid JSON ({exc})")
+            doc = None
+        except OSError:
+            doc = None
+        if isinstance(doc, dict):
+            cenv = doc.get("env") if isinstance(doc.get("env"), dict) else {}
+            merged = dict(ambient)
+            for k, v in cenv.items():
+                if isinstance(k, str) and isinstance(v, str):
+                    merged[k] = v
+            url = str(cenv.get("ANTHROPIC_BASE_URL") or "").strip()
+            if url:
+                targets.append((f"{claude_path} (ANTHROPIC_BASE_URL)", url, merged))
+
+    opencode_path = os.path.join(base, ".config", "opencode", "opencode.json")
+    if os.path.isfile(opencode_path):
+        try:
+            with open(opencode_path, encoding="utf-8") as fh:
+                oc = json.load(fh)
+        except Exception:
+            # OpenCode accepts JSONC comments; never emit false-positive parse errors here.
+            oc = None
+        if isinstance(oc, dict) and isinstance(oc.get("provider"), dict):
+            for pname, pspec in sorted(oc["provider"].items()):
+                if not isinstance(pspec, dict):
+                    continue
+                opts = pspec.get("options") if isinstance(pspec.get("options"), dict) else {}
+                url = str(opts.get("baseURL") or pspec.get("baseURL") or "").strip()
+                if url:
+                    targets.append((f"{opencode_path} (provider.{pname}.baseURL)", url, ambient))
+
+    probed: set[tuple[str, int]] = set()
+    for label, url, env_map in targets:
+        try:
+            parsed = urllib.parse.urlparse(url)
+            host = parsed.hostname
+            port = parsed.port  # Explicit port only to avoid false probes on default :80/:443
+        except ValueError:
+            warnings.append(f"{label} has malformed URL ({url})")
+            continue
+        if not host or host not in ("127.0.0.1", "localhost", "::1"):
+            continue
+        has_proxy = any(
+            str(env_map.get(k) or "").strip()
+            for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")
+        )
+        if has_proxy:
+            no_proxy_val = ",".join(
+                str(env_map.get(k) or "") for k in ("NO_PROXY", "no_proxy") if env_map.get(k)
+            )
+            if not _no_proxy_covers_host(no_proxy_val, host):
+                warnings.append(
+                    f"{label} targets loopback {host} while proxy env is active, "
+                    f"but NO_PROXY/no_proxy does not list '{host}'"
+                )
+        if port is not None and (host, port) not in probed and len(probed) < 4:
+            probed.add((host, port))
+            try:
+                with socket.create_connection((host, port), timeout=timeout_s):
+                    pass
+            except OSError:
+                warnings.append(f"{label} loopback endpoint ({url}) is currently unreachable")
+    return warnings
+
+
+def check_recent_auth_billing_errors(logs_db: str, *, hours: int = 24) -> list[str]:
+    """Surface recent 401/402/403 auth or billing errors from Bifrost logs.db even for low sample counts."""
+    if not os.path.isfile(logs_db):
+        return []
+    try:
+        with sqlite3.connect(f"file:{logs_db}?mode=ro", uri=True, timeout=5.0) as conn:
+            cols = {row[1] for row in conn.execute("PRAGMA table_info(logs)").fetchall()}
+            if not cols or "provider" not in cols or "timestamp" not in cols:
+                return []
+            code_col = next((c for c in ("status_code", "http_status", "error_code") if c in cols), None)
+            has_err = "error_details" in cols
+            if not code_col and not has_err:
+                return []
+            select_cols = ["COALESCE(provider, '')"]
+            if code_col:
+                select_cols.append(code_col)
+            if has_err:
+                select_cols.append("error_details")
+            where_parts = [f"datetime(timestamp) >= datetime('now', '-{int(hours)} hours')"]
+            if "status" in cols:
+                where_parts.append("LOWER(COALESCE(status, '')) NOT IN ('success', 'cancelled')")
+            q = f"SELECT {', '.join(select_cols)} FROM logs WHERE {' AND '.join(where_parts)}"
+            rows = conn.execute(q).fetchall()
+    except Exception:
+        return []
+
+    counts: dict[tuple[str, int], int] = {}
+    for row in rows:
+        prov = str(row[0] or "unknown").strip() or "unknown"
+        idx = 1
+        code: int | None = None
+        if code_col:
+            raw_c = row[idx]
+            idx += 1
+            try:
+                if raw_c is not None:
+                    code = int(raw_c)
+            except (TypeError, ValueError):
+                code = None
+        if code is None and has_err:
+            raw_err = row[idx]
+            if isinstance(raw_err, str) and raw_err.strip().startswith("{"):
+                try:
+                    parsed_err = json.loads(raw_err)
+                    if isinstance(parsed_err, dict) and parsed_err.get("status_code") is not None:
+                        code = int(parsed_err["status_code"])
+                except Exception:
+                    code = None
+        if code in (401, 402, 403):
+            counts[(prov, code)] = counts.get((prov, code), 0) + 1
+
+    out: list[str] = []
+    for (prov, code), cnt in sorted(counts.items()):
+        out.append(
+            f"Auth/billing errors ({hours}h): {prov} HTTP {code} x{cnt} "
+            f"(check key/balance or run `bifrost-probe-models --provider {prov}`)"
+        )
+    return out
 
 
 def check_runtime_health(health_path: str) -> int:
@@ -426,11 +606,15 @@ def main(argv: list[str] | None = None) -> int:
     for w in check_provider_reachability(os.path.join(BIFROST_DIR, "config.json")):
         print(f"[WARN] {w}")
     codex_cfg = os.path.expanduser(os.environ.get("CODEX_CONFIG_PATH", "~/.codex/config.toml"))
-    for w in check_codex_wire_compatibility(codex_cfg):
+    for w in check_codex_config(codex_cfg):
+        print(f"[WARN] {w}")
+    for w in check_client_gateway_configs():
         print(f"[WARN] {w}")
 
     logs_db = os.path.join(BIFROST_DIR, "logs.db")
     if os.path.isfile(logs_db):
+        for w in check_recent_auth_billing_errors(logs_db, hours=args.slo_hours):
+            print(f"[WARN] {w}")
         try:
             slo = evaluate_slo_window(logs_db, hours=args.slo_hours, min_samples=args.min_samples)
             if slo["total_calls"] == 0:
