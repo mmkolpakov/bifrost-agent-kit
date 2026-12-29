@@ -99,6 +99,17 @@
       "priority": 10,
       "cel_expression": "(provider == 'gateway-responses' || provider == 'gateway-chat') && model.startsWith('claude-')",
       "targets": [{ "provider": "gateway-anthropic", "weight": 1 }]
+    },
+    {
+      "id": "failover-stateless-anthropic-example",
+      "name": "Automatic server-side failover for stateless Anthropic Messages (example)",
+      "description": "Enable only for stateless protocols (Anthropic Messages / Chat Completions); never cross-provider fail over stateful OpenAI Responses threads.",
+      "enabled": false,
+      "scope": "global",
+      "priority": 20,
+      "cel_expression": "provider == 'gateway-anthropic' && model == 'replace-with-claude-model'",
+      "targets": [{ "provider": "gateway-anthropic", "model": "replace-with-claude-model", "weight": 1 }],
+      "fallbacks": ["backup-anthropic/replace-with-claude-model"]
     }
   ]
 }

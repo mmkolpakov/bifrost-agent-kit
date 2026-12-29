@@ -48,7 +48,7 @@ MAX_DISABLED_MCP_SERVERS = 32
 MIN_TIMEOUT_S = 10
 MAX_TIMEOUT_S = 3600
 MIN_MAX_TOKENS = 256
-MAX_MAX_TOKENS = 131072
+MAX_MAX_TOKENS = 1_048_576
 
 
 def load_roles(path: Path) -> dict[str, dict[str, Any]]:

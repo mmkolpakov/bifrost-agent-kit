@@ -2,6 +2,15 @@
 
 All notable changes to `bifrost-agent-kit` are documented in this file.
 
+## [2.4.0] - 2026-12-29
+
+### Changed
+- **Eliminated model-era hardcoding & self-blocking limits:**
+  - Raised `MAX_MAX_TOKENS` from `131072` to `1_048_576` in `scripts/bifrost-mcp-server.py` (`SERVER_VERSION = "2.4.0"`) and `scripts/sync-roles.py` so high-output frontier models (`262K`–`524K+`) are never rejected.
+  - Restricted Anthropic 8K/no-effort legacy cap in `bifrost-mcp-server.py` strictly to `claude-3` (no longer caps future Haiku 4.5 / 5.x models).
+  - Updated `scripts/sync-codex-catalog.py` to enrich context windows, input modalities, and reasoning support from an optional local `models.dev` JSON (`--models-dev-json`, auto-checking `~/.cache/opencode/models.json` and `~/.cache/models.dev/api.json` offline) with version-agnostic family fallbacks (`gpt-`, `qwen`, `deepseek-`, `minimax-`, `glm-` instead of pinned generation numbers).
+- **Native Bifrost server-side failover template:** added a disabled-by-default stateless Anthropic `routing_rules` `fallbacks` example in `examples/providers/multi-protocol-gateway.example.json`.
+
 ## [2.3.2] - 2026-12-29
 
 ### Added

@@ -202,10 +202,10 @@ class TestMcpRolesAndAnthropicTruncation(unittest.TestCase):
         self.assertEqual(mcp_server.DEFAULT_ANTHROPIC_MAX_TOKENS, 32768)
         self.assertEqual(mcp_server.DEFAULT_ANTHROPIC_HIGH_MAX_TOKENS, 49152)
         self.assertEqual(mcp_server.DEFAULT_TIMEOUT_S, 300)
-        self.assertEqual(mcp_server._default_anthropic_max_tokens("gw-anthropic/claude-haiku-4-5", "high"), 8192)
+        self.assertEqual(mcp_server._default_anthropic_max_tokens("gw-anthropic/claude-3-5-haiku", "high"), 8192)
         self.assertEqual(mcp_server._default_anthropic_max_tokens("gw-anthropic/claude-fable-5-2", "medium"), 32768)
         self.assertEqual(mcp_server._default_anthropic_max_tokens("gw-anthropic/claude-opus-5-6", "high"), 49152)
-        self.assertIsNone(mcp_server._anthropic_effort("gw-anthropic/claude-haiku-5-5", "high"))
+        self.assertIsNone(mcp_server._anthropic_effort("gw-anthropic/claude-3-5-haiku", "high"))
         self.assertIsNone(mcp_server._anthropic_effort("gw-anthropic/claude-opus-5-6", "none"))
         self.assertEqual(mcp_server._anthropic_effort("gw-anthropic/claude-opus-5-6", "minimal"), "low")
         self.assertEqual(mcp_server._anthropic_effort("gw-anthropic/claude-opus-5-6", "medium"), "medium")
@@ -1966,6 +1966,15 @@ class TestMegaSessionTimeoutsAndQuorum(unittest.TestCase):
             with sqlite3.connect(str(old_db)) as conn:
                 conn.execute("CREATE TABLE logs (timestamp TEXT, provider TEXT, status TEXT)")
             self.assertEqual(doctor.check_recent_auth_billing_errors(str(old_db), hours=24), [])
+
+            # v2.4.0: high-output models (>131072) and future Haiku models must NOT be self-blocked
+            self.assertGreaterEqual(mcp_server.MAX_MAX_TOKENS, 1_000_000)
+            self.assertGreaterEqual(sync_roles.MAX_MAX_TOKENS, 1_000_000)
+            self.assertEqual(mcp_server._validate_explicit_max_tokens(524288), 524288)
+            self.assertEqual(mcp_server._anthropic_effort("gw/claude-haiku-5-6", "high"), "high")
+            self.assertGreater(mcp_server._default_anthropic_max_tokens("gw/claude-haiku-5-6", "high"), 8192)
+            self.assertIsNone(mcp_server._anthropic_effort("gw/claude-3-5-haiku", "high"))
+            self.assertEqual(mcp_server._default_anthropic_max_tokens("gw/claude-3-5-haiku", "high"), 8192)
 
 
 if __name__ == "__main__":

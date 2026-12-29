@@ -64,7 +64,7 @@ BIFROST_HEALTH_PATH = os.path.expanduser(
     os.environ.get("BIFROST_HEALTH_PATH", "~/.cache/bifrost/health.json")
 )
 MIN_MAX_TOKENS = 256
-MAX_MAX_TOKENS = 131072
+MAX_MAX_TOKENS = 1_048_576
 DEFAULT_TIMEOUT_S = 300
 MIN_TIMEOUT_S = 10
 MAX_TIMEOUT_S = 3600
@@ -150,7 +150,7 @@ CHAT_PROVIDERS = {
 }
 
 SERVER_NAME = "bifrost-models"
-SERVER_VERSION = "2.3.0"
+SERVER_VERSION = "2.4.0"
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
 DEFAULT_DETACH_AFTER_S = 230.0
 MAX_DETACH_AFTER_S = 290.0
@@ -1634,14 +1634,14 @@ _ANTHROPIC_EFFORT_MAP = {
 
 def _anthropic_effort(model: str, reasoning_effort: str | None) -> str | None:
     low = model.lower()
-    if "claude-3-" in low or "claude-3." in low or "haiku" in low:
+    if "claude-3-" in low or "claude-3." in low:
         return None
     return _ANTHROPIC_EFFORT_MAP.get((reasoning_effort or "").strip().lower())
 
 
 def _default_anthropic_max_tokens(model: str, reasoning_effort: str | None = None) -> int:
     low = model.lower()
-    if "claude-3-" in low or "claude-3." in low or "haiku" in low:
+    if "claude-3-" in low or "claude-3." in low:
         return 8192
     if (reasoning_effort or "").strip().lower() in ("high", "xhigh", "max"):
         return DEFAULT_ANTHROPIC_HIGH_MAX_TOKENS

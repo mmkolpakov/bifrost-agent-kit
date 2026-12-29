@@ -218,6 +218,45 @@ class TestCodexCatalogSync(unittest.TestCase):
         self.assertEqual(stats_rec["hidden_degraded"], 0)
         self.assertEqual({e["slug"] for e in recovered}, {"gw/gpt-6.3-astra", "gw/flaky-model"})
 
+    def test_v240_models_dev_enrichment_and_version_agnostic_fallbacks(self) -> None:
+        import json
+        with tempfile.TemporaryDirectory() as tmp:
+            md_path = os.path.join(tmp, "models.json")
+            with open(md_path, "w", encoding="utf-8") as fh:
+                json.dump(
+                    {
+                        "openrouter": {
+                            "models": {
+                                "acme/future-coder-x": {
+                                    "limit": {"context": 2_000_000, "output": 262_144},
+                                    "modalities": {"input": ["text", "image"], "output": ["text"]},
+                                    "reasoning": True,
+                                }
+                            }
+                        }
+                    },
+                    fh,
+                )
+            idx = sync_codex_catalog._load_models_dev_index(md_path)
+            raw = [
+                {"id": "gw/future-coder-x"},
+                {"id": "gw/gpt-7-nova"},
+                {"id": "gw/qwen5-max"},
+                {"id": "gw/deepseek-v5-pro"},
+            ]
+            entries, _ = sync_codex_catalog.build_catalog_entries(
+                raw, {"schema_version": 1, "entries": {}}, models_dev_index=idx
+            )
+            by_slug = {e["slug"]: e for e in entries}
+            # Enriched directly from models.dev without hardcoded prefix matching
+            self.assertEqual(by_slug["gw/future-coder-x"]["max_context_window"], 2_000_000)
+            self.assertEqual(by_slug["gw/future-coder-x"]["input_modalities"], ["text", "image"])
+            self.assertIn("high", [r["effort"] for r in by_slug["gw/future-coder-x"]["supported_reasoning_levels"]])
+            # Version-agnostic fallbacks work for future generations (gpt-7, qwen5, deepseek-v5)
+            for s in ("gw/gpt-7-nova", "gw/qwen5-max", "gw/deepseek-v5-pro"):
+                self.assertEqual(by_slug[s]["max_context_window"], 1_000_000)
+                self.assertEqual(by_slug[s]["input_modalities"], ["text", "image"])
+
 
 if __name__ == "__main__":
     unittest.main()

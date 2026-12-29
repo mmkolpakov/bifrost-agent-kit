@@ -72,26 +72,96 @@ def _provider_badge(provider: str) -> str:
     return (parts[0][0] + parts[-1][0]).upper()
 
 
-def _infer_context_window(model_id: str, meta: dict[str, Any]) -> int:
+def _load_models_dev_index(path: str | None = None) -> dict[str, dict[str, Any]]:
+    """Load optional local models.dev JSON (e.g. ~/.cache/opencode/models.json) offline for metadata enrichment."""
+    candidates: list[str] = []
+    if path is not None:
+        if path.strip():
+            candidates.append(os.path.expanduser(path.strip()))
+    else:
+        env_p = os.environ.get("MODELS_DEV_JSON", "").strip()
+        if env_p:
+            candidates.append(os.path.expanduser(env_p))
+        else:
+            candidates.extend([
+                os.path.expanduser("~/.cache/opencode/models.json"),
+                os.path.expanduser("~/.cache/models.dev/api.json"),
+            ])
+    src_path = next((p for p in candidates if os.path.isfile(p)), None)
+    if not src_path:
+        return {}
+    try:
+        with open(src_path, encoding="utf-8") as fh:
+            raw = json.load(fh)
+    except Exception:
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    index: dict[str, dict[str, Any]] = {}
+    for pinfo in raw.values():
+        if not isinstance(pinfo, dict):
+            continue
+        models_map = pinfo.get("models")
+        if not isinstance(models_map, dict):
+            continue
+        for mid, minfo in models_map.items():
+            if not isinstance(minfo, dict):
+                continue
+            bare = str(mid).split("/")[-1].split("@", 1)[0].strip().lower()
+            if not bare:
+                continue
+            cur = index.setdefault(bare, {"context": 0, "input_modalities": [], "reasoning": False})
+            lim = minfo.get("limit")
+            if isinstance(lim, dict):
+                ctx = lim.get("context")
+                if isinstance(ctx, int) and ctx > cur["context"]:
+                    cur["context"] = ctx
+            mods = minfo.get("modalities")
+            if isinstance(mods, dict) and isinstance(mods.get("input"), list):
+                for m in ("text", "image"):
+                    if m in mods["input"] and m not in cur["input_modalities"]:
+                        cur["input_modalities"].append(m)
+            if minfo.get("reasoning") is True:
+                cur["reasoning"] = True
+    return index
+
+
+def _infer_context_window(
+    model_id: str,
+    meta: dict[str, Any],
+    md_meta: dict[str, Any] | None = None,
+) -> int:
     for key in ("context_window", "context_length", "max_context_tokens", "max_input_tokens"):
         val = meta.get(key)
         if isinstance(val, int) and val > 0:
             return val
+    if isinstance(md_meta, dict) and isinstance(md_meta.get("context"), int) and md_meta["context"] > 0:
+        return md_meta["context"]
     low = model_id.lower()
-    if low.startswith(("claude-", "gpt-6", "gpt-5", "gemini-", "kimi-", "deepseek-v4", "glm-5", "minimax-m4", "qwen4")):
+    if low.startswith(("claude-3-", "claude-3.")):
+        return 200_000
+    if low.startswith(("gpt-4-", "gpt-4o", "gpt-3.5")):
+        return 128_000
+    if low.startswith(("claude-", "gpt-", "gemini-", "kimi-", "deepseek-", "glm-", "minimax-", "qwen")):
         return 1_000_000
     if low.startswith("grok-"):
         return 500_000
-    if low.startswith("deepseek-"):
-        return 128_000
     return 272_000
 
 
-def _infer_efforts(model_id: str, meta: dict[str, Any]) -> tuple[str, list[dict[str, str]]]:
+def _infer_efforts(
+    model_id: str,
+    meta: dict[str, Any],
+    md_meta: dict[str, Any] | None = None,
+) -> tuple[str, list[dict[str, str]]]:
     low = model_id.lower()
     if low.startswith(("claude-", "gpt-", "o1", "o3", "o4")):
         effs = ["low", "medium", "high", "xhigh", "max"]
-    elif meta.get("supports_reasoning") or any(k in low for k in ("grok", "deepseek", "kimi", "glm", "qwen")):
+    elif (
+        meta.get("supports_reasoning")
+        or (isinstance(md_meta, dict) and md_meta.get("reasoning") is True)
+        or any(k in low for k in ("grok", "deepseek", "kimi", "glm", "qwen", "minimax"))
+    ):
         effs = ["low", "medium", "high"]
     else:
         effs = ["none"]
@@ -100,7 +170,11 @@ def _infer_efforts(model_id: str, meta: dict[str, Any]) -> tuple[str, list[dict[
     return default, levels
 
 
-def _infer_modalities(model_id: str, meta: dict[str, Any]) -> list[str]:
+def _infer_modalities(
+    model_id: str,
+    meta: dict[str, Any],
+    md_meta: dict[str, Any] | None = None,
+) -> list[str]:
     raw = meta.get("input_modalities")
     if not isinstance(raw, list):
         caps = meta.get("capabilities")
@@ -110,8 +184,12 @@ def _infer_modalities(model_id: str, meta: dict[str, Any]) -> list[str]:
         mods = [m for m in ("text", "image") if m in raw]
         if mods:
             return mods
+    if isinstance(md_meta, dict) and isinstance(md_meta.get("input_modalities"), list):
+        mods = [m for m in ("text", "image") if m in md_meta["input_modalities"]]
+        if mods:
+            return mods
     low = model_id.lower()
-    if low.startswith(("claude-", "gpt-", "gemini-", "grok-")):
+    if low.startswith(("claude-", "gpt-", "gemini-", "grok-", "qwen", "deepseek-", "minimax-")):
         return ["text", "image"]
     return ["text"]
 
@@ -152,6 +230,7 @@ def build_catalog_entries(
     auto_compact_token_limit: int = -1,
     tool_mode: str = "",
     experimental_supported_tools: list[str] | None = None,
+    models_dev_index: dict[str, dict[str, Any]] | None = None,
     now_ts: float | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
     now = time.time() if now_ts is None else now_ts
@@ -178,12 +257,14 @@ def build_catalog_entries(
 
         badge = _provider_badge(prov)
         status_tag = f" [! {detail}]" if eff_status == "degraded" else ""
-        default_eff, levels = _infer_efforts(model_id, m)
+        bare_id = model_id.split("/")[-1].split("@", 1)[0].strip().lower()
+        md_meta = models_dev_index.get(bare_id) if isinstance(models_dev_index, dict) else None
+        default_eff, levels = _infer_efforts(model_id, m, md_meta)
         desc = f"{model_id} via {prov or 'bifrost'}"
         if eff_status == "degraded":
             desc += f" (temporarily degraded: {detail})"
 
-        max_cw = _infer_context_window(model_id, m)
+        max_cw = _infer_context_window(model_id, m, md_meta)
         cw = min(max_cw, default_context_window) if default_context_window > 0 else max_cw
         prio = idx + 10000 if eff_status == "degraded" else idx
         eff_pct = max(1, min(100, int(effective_context_percent)))
@@ -218,7 +299,7 @@ def build_catalog_entries(
             "context_window": cw,
             "max_context_window": max_cw,
             "effective_context_window_percent": eff_pct,
-            "input_modalities": _infer_modalities(model_id, m),
+            "input_modalities": _infer_modalities(model_id, m, md_meta),
             "service_tiers": [],
         }
         compact_lim = _resolve_auto_compact_limit(cw, auto_compact_token_limit)
@@ -391,6 +472,11 @@ def main() -> int:
         action="store_true",
         help="Include Anthropic/Claude models in Codex catalog (off by default: Codex wire_api='responses' breaks on Anthropic max_output_tokens).",
     )
+    parser.add_argument(
+        "--models-dev-json",
+        default=None,
+        help="Optional local models.dev JSON path for context/modality/reasoning enrichment (auto-checks ~/.cache/opencode/models.json; pass '' to disable).",
+    )
     parser.add_argument("--timeout", type=int, default=15, help="HTTP timeout in seconds.")
     args = parser.parse_args()
     if args.default_context_window < 0:
@@ -449,6 +535,7 @@ def main() -> int:
         save_health(health_store, args.health)
 
     exp_tools = [t.strip() for t in args.experimental_supported_tools.split(",") if t.strip()]
+    md_index = _load_models_dev_index(args.models_dev_json)
     merged, stats = build_catalog_entries(
         raw_models,
         health_store,
@@ -459,6 +546,7 @@ def main() -> int:
         auto_compact_token_limit=args.auto_compact_token_limit,
         tool_mode=args.tool_mode,
         experimental_supported_tools=exp_tools,
+        models_dev_index=md_index,
     )
     if not merged and os.path.isfile(out_path):
         print("Warning: 0 models left after sync; keeping previous catalog.", file=sys.stderr)
