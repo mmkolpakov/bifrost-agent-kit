@@ -1837,15 +1837,16 @@ class TestMegaSessionTimeoutsAndQuorum(unittest.TestCase):
             {"id": "codex-sale/gpt-6.3-astra"},
             {"id": "quanteex-anthropic/claude-opus-5-6"},
             {"id": "byesu-anthropic/claude-sonnet-5-6"},
+            {"id": "gw/anthropic/claude-opus-5-6"},
             {"id": "jetapi/qwen4-max"},
         ]
         entries, stats = sync_cat.build_catalog_entries(raw, {})
         slugs = [e["slug"] for e in entries]
         self.assertEqual(slugs, ["codex-sale/gpt-6.3-astra", "jetapi/qwen4-max"])
-        self.assertEqual(stats["skipped_incompatible_wire"], 2)
+        self.assertEqual(stats["skipped_incompatible_wire"], 3)
 
         entries_all, stats_all = sync_cat.build_catalog_entries(raw, {}, include_anthropic=True)
-        self.assertEqual(len(entries_all), 4)
+        self.assertEqual(len(entries_all), 5)
         self.assertEqual(stats_all["skipped_incompatible_wire"], 0)
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -1856,6 +1857,8 @@ class TestMegaSessionTimeoutsAndQuorum(unittest.TestCase):
                     {
                         "providers": {
                             "dead-local": {"network_config": {"base_url": "http://127.0.0.1:1"}},
+                            "bad-port": {"network_config": {"base_url": "http://127.0.0.1:bad"}},
+                            "bad-net": {"network_config": "not-a-dict"},
                             "remote-ok": {"network_config": {"base_url": "https://example.invalid"}},
                         }
                     }
@@ -1863,9 +1866,11 @@ class TestMegaSessionTimeoutsAndQuorum(unittest.TestCase):
                 encoding="utf-8",
             )
             w_prov = doctor.check_provider_reachability(str(cfg), timeout_s=0.2)
-            self.assertEqual(len(w_prov), 1)
-            self.assertIn("dead-local", w_prov[0])
+            self.assertEqual(len(w_prov), 2)
+            self.assertTrue(any("dead-local" in w for w in w_prov))
+            self.assertTrue(any("bad-port" in w and "malformed" in w for w in w_prov))
 
+            # Explicit wire_api="responses" -> warns
             codex_bad = td / "bad.toml"
             codex_bad.write_text(
                 'model = "byesu-anthropic/claude-opus-5-6"\nwire_api = "responses"\n',
@@ -1874,6 +1879,25 @@ class TestMegaSessionTimeoutsAndQuorum(unittest.TestCase):
             w_bad = doctor.check_codex_wire_compatibility(str(codex_bad))
             self.assertEqual(len(w_bad), 1)
             self.assertIn("max_output_tokens", w_bad[0])
+
+            # Omitted wire_api (Codex defaults to responses!) -> also warns
+            codex_default_wire = td / "default_wire.toml"
+            codex_default_wire.write_text(
+                'model = "byesu-anthropic/claude-opus-5-6"\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(len(doctor.check_codex_wire_compatibility(str(codex_default_wire))), 1)
+
+            # Active provider uses wire_api="chat" while unrelated profile has "responses" -> NO false positive!
+            codex_chat_ok = td / "chat_ok.toml"
+            codex_chat_ok.write_text(
+                'model = "byesu-anthropic/claude-opus-5-6"\n'
+                'model_provider = "chat_gw"\n'
+                '[model_providers.chat_gw]\nwire_api = "chat"\n'
+                '[profiles.other]\nwire_api = "responses"\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(doctor.check_codex_wire_compatibility(str(codex_chat_ok)), [])
 
             codex_ok = td / "ok.toml"
             codex_ok.write_text(

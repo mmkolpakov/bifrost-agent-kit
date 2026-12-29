@@ -54,7 +54,7 @@ def _percentile(sorted_vals: list[float], q: float) -> float:
 
 
 def check_provider_reachability(config_path: str, *, timeout_s: float = 1.5) -> list[str]:
-    """Check configured Bifrost provider base_urls (catching dead loopback entries like 127.0.0.1:8080)."""
+    """Check configured Bifrost loopback provider base_urls (e.g. unreachable 127.0.0.1:8080)."""
     warnings: list[str] = []
     if not os.path.isfile(config_path):
         return warnings
@@ -69,15 +69,20 @@ def check_provider_reachability(config_path: str, *, timeout_s: float = 1.5) -> 
     for pname, prec in sorted(providers.items()):
         if not isinstance(prec, dict):
             continue
-        net = prec.get("network_config") or {}
-        base_url = str(net.get("base_url") or prec.get("base_url") or "").strip()
+        net = prec.get("network_config")
+        net_dict = net if isinstance(net, dict) else {}
+        base_url = str(net_dict.get("base_url") or prec.get("base_url") or "").strip()
         if not base_url:
             continue
-        parsed = urllib.parse.urlparse(base_url)
-        host = parsed.hostname
+        try:
+            parsed = urllib.parse.urlparse(base_url)
+            host = parsed.hostname
+            port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        except ValueError:
+            warnings.append(f"Provider '{pname}' has malformed base_url ({base_url})")
+            continue
         if not host:
             continue
-        port = parsed.port or (443 if parsed.scheme == "https" else 80)
         # Only TCP-probe loopback providers synchronously so doctor stays fast and offline-safe
         if host in ("127.0.0.1", "localhost", "::1"):
             try:
@@ -85,29 +90,67 @@ def check_provider_reachability(config_path: str, *, timeout_s: float = 1.5) -> 
                     pass
             except OSError:
                 warnings.append(
-                    f"Provider '{pname}' loopback base_url ({base_url}) is unreachable — remove dead local provider or start service"
+                    f"Provider '{pname}' loopback base_url ({base_url}) is currently unreachable "
+                    "(ignore if on-demand, otherwise start the local service or remove dead entry)"
                 )
     return warnings
 
 
+def _is_anthropic_model_ref(model: str) -> bool:
+    low = (model or "").strip().lower()
+    return (
+        "anthropic" in low
+        or "/claude-" in low
+        or low.startswith("claude-")
+    )
+
+
 def check_codex_wire_compatibility(codex_config_path: str) -> list[str]:
-    """Warn if ~/.codex/config.toml routes an Anthropic/Claude model through wire_api='responses'."""
+    """Warn if ~/.codex/config.toml routes an Anthropic/Claude default model via wire_api='responses'."""
     warnings: list[str] = []
     if not os.path.isfile(codex_config_path):
         return warnings
     try:
-        with open(codex_config_path, encoding="utf-8") as fh:
-            txt = fh.read()
+        with open(codex_config_path, "rb") as fh:
+            raw_bytes = fh.read()
     except Exception:
         return warnings
-    m_model = re.search(r'^\s*model\s*=\s*"([^"]+)"', txt, re.M)
-    has_responses = bool(re.search(r'^\s*wire_api\s*=\s*"responses"', txt, re.M))
-    if m_model and has_responses:
-        mod = m_model.group(1).strip()
-        low = mod.lower()
-        if "anthropic" in low or "/claude-" in low or low.startswith("claude-"):
+
+    try:
+        import tomllib  # Python 3.11+ stdlib
+        doc = tomllib.loads(raw_bytes.decode("utf-8", errors="replace"))
+    except ImportError:
+        doc = None
+    except Exception as exc:
+        warnings.append(f"{codex_config_path} failed TOML parse: {exc}")
+        return warnings
+
+    if isinstance(doc, dict):
+        mod = str(doc.get("model") or "").strip()
+        if not mod or not _is_anthropic_model_ref(mod):
+            return warnings
+        prov_name = str(doc.get("model_provider") or "").strip()
+        providers = doc.get("model_providers")
+        wire = str(doc.get("wire_api") or "").strip().lower()
+        if prov_name and isinstance(providers, dict) and isinstance(providers.get(prov_name), dict):
+            wire = str(providers[prov_name].get("wire_api") or wire).strip().lower()
+        # Codex CLI defaults to wire_api="responses" when unset
+        effective_wire = wire or "responses"
+        if effective_wire == "responses":
             warnings.append(
                 f"{codex_config_path} routes Anthropic model '{mod}' via wire_api='responses' "
+                "(causes max_output_tokens failures; switch default model to an OpenAI-wire model)"
+            )
+        return warnings
+
+    # Python 3.10 fallback (top-level keys only, before first [table])
+    top = raw_bytes.decode("utf-8", errors="replace").split("\n[", 1)[0]
+    m_model = re.search(r"""^\s*model\s*=\s*["']([^"']+)["']""", top, re.M)
+    if m_model and _is_anthropic_model_ref(m_model.group(1)):
+        m_wire = re.search(r"""^\s*wire_api\s*=\s*["']([^"']+)["']""", top, re.M)
+        if not m_wire or m_wire.group(1).strip().lower() == "responses":
+            warnings.append(
+                f"{codex_config_path} routes Anthropic model '{m_model.group(1).strip()}' via wire_api='responses' "
                 "(causes max_output_tokens failures; switch default model to an OpenAI-wire model)"
             )
     return warnings

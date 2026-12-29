@@ -130,7 +130,15 @@ def _is_responses_wire_incompatible(provider: str, model_id: str) -> bool:
     """Anthropic models/providers break on Codex CLI wire_api='responses' (max_output_tokens)."""
     p = provider.lower()
     m = model_id.lower()
-    return p == "anthropic" or p.endswith("-anthropic") or m.startswith("claude-")
+    return (
+        p == "anthropic"
+        or p.endswith("-anthropic")
+        or p.startswith("anthropic-")
+        or m.startswith("claude-")
+        or "/claude-" in m
+        or m.startswith("anthropic/")
+        or "/anthropic/" in m
+    )
 
 
 def build_catalog_entries(
@@ -475,7 +483,8 @@ def main() -> int:
 
     print(
         f"Wrote {out_path}: {stats['included']} models "
-        f"(hidden_degraded={stats['hidden_degraded']}, skipped_non_chat={stats['skipped_non_chat']})."
+        f"(hidden_degraded={stats['hidden_degraded']}, skipped_non_chat={stats['skipped_non_chat']}, "
+        f"skipped_incompatible_wire={stats['skipped_incompatible_wire']})."
     )
     if args.restart_app:
         restart_desktop_app()

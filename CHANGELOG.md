@@ -2,6 +2,14 @@
 
 All notable changes to `bifrost-agent-kit` are documented in this file.
 
+## [2.2.3] - 2026-12-29
+
+- **PEP 621 packaging fix (`pyproject.toml`):** removed invalid `url` key from `project.authors` so `uv tool install` / `pip install` builds cleanly with modern `setuptools`.
+- **Hardened Codex catalog filter & doctor diagnostics (`scripts/sync-codex-catalog.py`, `scripts/doctor.py`):**
+  - `_is_responses_wire_incompatible` now catches nested Anthropic slugs (e.g. `gw/anthropic/claude-opus-5-6`) and `sync-codex-catalog` prints `skipped_incompatible_wire` in its summary.
+  - `check_provider_reachability` guards malformed ports (`ValueError`) and non-dict `network_config` instead of crashing `bifrost-doctor`.
+  - `check_codex_wire_compatibility` now parses TOML via stdlib `tomllib` (avoiding cross-table regex false positives and catching Codex's default omitted `wire_api="responses"`).
+
 ## [2.2.2] - 2026-12-28
 
 - **Prevent Codex CLI `max_output_tokens` failures (`scripts/sync-codex-catalog.py`):** filter out Anthropic/Claude models by default (`_is_responses_wire_incompatible`) when generating `~/.codex/bifrost-catalog.json` because Codex CLI uses `wire_api="responses"` (pass `--include-anthropic` to opt in explicitly).
