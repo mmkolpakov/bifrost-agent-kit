@@ -38,7 +38,7 @@ Each catalog entry emits both `context_window`, `max_context_window` (`>= contex
 ## Optional Companion Tools & Multi-User Agent Skills
 
 - **Up-to-date library docs:** uncomment `[mcp_servers.context7]` in `config.snippet.toml` (remote HTTP MCP, zero local process).
-- **Browser DevTools inspection:** uncomment `[mcp_servers.chrome-devtools]` (`chrome-devtools-mcp@1.17.0` pinned) for console/network/LCP/heap + screenshots without duplicating Playwright's tool surface alongside Codex's bundled browser plugins.
+- **Browser DevTools inspection:** uncomment `[mcp_servers.chrome-devtools]` (`chrome-devtools-mcp@1.16.0` pinned) for console/network/LCP/heap + screenshots without duplicating Playwright's tool surface alongside Codex's bundled browser plugins.
 - **Scientific PDFs (tables/equations/figures):** install the standalone CLI `uv tool install docling --index-strategy unsafe-best-match --extra-index-url https://download.pytorch.org/whl/cpu` so Codex can invoke `docling` directly from the shell.
 - **Cross-agent skills & setup:** use [caliber (`caliber-labs/ai-setup`)](https://github.com/caliber-labs/ai-setup) for Claude/Codex/Cursor/OpenCode setup and `sync-ai-policy` for Antigravity + workstation guardrail sync (`presets/skills/AGENTS-skills-guardrail.md`).
 - **Code navigation (optional, zero LSP RAM overhead):** install [`colbymchenry/codegraph`](https://github.com/colbymchenry/codegraph) (`codegraph serve --mcp`), add `.codegraph/` to global `~/.config/git/ignore`, and run `codegraph init` inside large repositories.

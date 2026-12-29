@@ -14,7 +14,7 @@
     "chrome-devtools": {
       "transport": "stdio",
       "command": "npx",
-      "args": ["-y", "chrome-devtools-mcp@1.17.0"],
+      "args": ["-y", "chrome-devtools-mcp@1.16.0"],
       "required": false,
       "startup_timeout_sec": 30,
       "tool_timeout_sec": 60,

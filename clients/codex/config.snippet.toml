@@ -28,5 +28,5 @@ supports_websockets = false
 #
 # [mcp_servers.chrome-devtools]
 # command = "npx"
-# args = ["-y", "chrome-devtools-mcp@1.17.0"]
+# args = ["-y", "chrome-devtools-mcp@1.16.0"]
 # required = false
