@@ -15,10 +15,12 @@ import datetime as dt
 import fcntl
 import json
 import os
+import re
 import sqlite3
 import sys
 import tempfile
 import time
+import urllib.request
 from typing import Any, Iterator
 
 DEFAULT_HEALTH_PATH = os.path.expanduser(
@@ -38,6 +40,15 @@ BACKOFF_LADDERS: dict[str, tuple[int, ...]] = {
 }
 OK_TTL_SECONDS = 86400  # 24h informational freshness window for healthy probes
 SCHEMA_VERSION = 1
+
+GATEWAY_MODELS_URL = "http://127.0.0.1:8088/openai/v1/models"
+
+# (tag, pattern) ordered by priority; each pattern is searched case-insensitively against model_id only.
+CAPABILITY_PATTERNS: list[tuple[str, str]] = [
+    ("tier:reasoning", r"o[0-9]|thinking|reasoner|r1|deepthink"),
+    ("tier:fast", r"flash|haiku|mini|turbo|fast|cheap"),
+    ("capability:vision", r"vision|vl\b|vlm|multimodal|4o|gemini"),
+]
 
 
 def classify_error(http_status: int, message: str = "") -> str:
@@ -315,10 +326,104 @@ def ingest_from_logs(
     return updated
 
 
+def fetch_gateway_models(url: str = GATEWAY_MODELS_URL, timeout: float = 5.0) -> list[dict[str, Any]]:
+    """Fetch the model list from the local Bifrost gateway with proxy bypass.
+
+    Returns the ``data`` array from the /openai/v1/models response, or an empty list on error.
+    """
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    req = urllib.request.Request(url, headers={"Accept": "application/json"})
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+    except Exception:
+        return []
+    return [item for item in payload.get("data", []) if isinstance(item, dict) and "id" in item]
+
+
+def annotate_model_capabilities(
+    providers: list[dict[str, Any]],
+    health_entries: dict[str, Any] | None = None,
+    free_providers: set[str] | None = None,
+) -> dict[str, Any]:
+    """Derive capability tags for each model from pattern matching on the model ID.
+
+    Pure and testable: accepts the ``data`` list from /openai/v1/models directly.
+    No hardcoded model names — only patterns.
+
+    Args:
+        providers:      list of model objects, each with at least ``"id"`` (``"provider/model"``).
+        health_entries: health store entries dict (for latency_p50_ms if recorded).
+        free_providers: provider keys that are quota-free (from BIFROST_MCP_FREE_PROVIDERS env var).
+
+    Returns:
+        ``{"models": {"provider/model": {"tags": [...], "latency_p50_ms": N|null}}}``
+    """
+    health_entries = health_entries or {}
+    free_providers = free_providers or set()
+    models: dict[str, Any] = {}
+
+    for item in providers:
+        full_id: str = str(item.get("id", ""))
+        if not full_id:
+            continue
+
+        if "/" in full_id:
+            provider_key, model_id = full_id.split("/", 1)
+        else:
+            provider_key, model_id = "", full_id
+
+        tags: list[str] = []
+
+        for tag, pattern in CAPABILITY_PATTERNS:
+            if re.search(pattern, model_id, re.IGNORECASE):
+                tags.append(tag)
+
+        # capability:tools — conservative default; always true.
+        tags.append("capability:tools")
+
+        if provider_key == "local":
+            tags.append("provider_class:local")
+
+        if free_providers and provider_key in free_providers:
+            if "provider_class:quota_free" not in tags:
+                tags.append("provider_class:quota_free")
+
+        model_ratio = item.get("model_ratio")
+        if isinstance(model_ratio, (int, float)) and not isinstance(model_ratio, bool) and model_ratio == 0:
+            if "provider_class:quota_free" not in tags:
+                tags.append("provider_class:quota_free")
+
+        entry = health_entries.get(full_id) or {}
+        latency_p50_ms: int | None = entry.get("latency_p50_ms")
+
+        models[full_id] = {"tags": tags, "latency_p50_ms": latency_p50_ms}
+
+    return {"models": models}
+
+
+def _capabilities_summary(cap: dict[str, Any]) -> str:
+    """Compact one-line summary of annotated capability data."""
+    models = cap.get("models", {})
+    total = len(models)
+    counters: dict[str, int] = {}
+    for entry in models.values():
+        for tag in entry.get("tags", []):
+            counters[tag] = counters.get(tag, 0) + 1
+    parts = [f"total={total}"]
+    for tag in ("tier:reasoning", "tier:fast", "capability:vision", "capability:tools",
+                "provider_class:local", "provider_class:quota_free"):
+        n = counters.get(tag)
+        if n:
+            parts.append(f"{tag.split(':', 1)[-1]}={n}")
+    return "capabilities: " + "  ".join(parts)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Inspect or update Bifrost ephemeral model health state.")
     parser.add_argument("--health", default=DEFAULT_HEALTH_PATH, help="Path to health.json.")
     parser.add_argument("--logs-db", default=DEFAULT_LOGS_DB, help="Path to Bifrost logs.db.")
+    parser.add_argument("--json", action="store_true", help="Emit JSON output.")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("show", help="Print current effective health states (honoring TTL expiry).")
@@ -329,6 +434,10 @@ def main() -> int:
 
     p_clr = sub.add_parser("clear", help="Clear degraded cooldowns (all or matching prefix/slug).")
     p_clr.add_argument("prefix", nargs="?", default="", help="Optional provider/model prefix to clear.")
+
+    p_cap = sub.add_parser("capabilities", help="Annotate live gateway models with capability tags.")
+    p_cap.add_argument("--gateway", default=GATEWAY_MODELS_URL, help="Bifrost /openai/v1/models URL.")
+    p_cap.add_argument("--timeout", type=float, default=5.0, help="HTTP fetch timeout in seconds.")
 
     args = parser.parse_args()
     store = load_health(args.health)
@@ -358,7 +467,35 @@ def main() -> int:
         print(f"Cleared {removed} health record(s) from {args.health}")
         return 0
 
+    if args.cmd == "capabilities":
+        raw_models = fetch_gateway_models(url=args.gateway, timeout=args.timeout)
+        free_env = os.environ.get("BIFROST_MCP_FREE_PROVIDERS", "")
+        free_set = {p.strip() for p in free_env.split(",") if p.strip()}
+        cap = annotate_model_capabilities(raw_models, health_entries=store.get("entries", {}), free_providers=free_set)
+        if args.json:
+            print(json.dumps({"model_capabilities": cap}, indent=2))
+        else:
+            print(_capabilities_summary(cap))
+            for slug in sorted(cap["models"]):
+                tags = ", ".join(cap["models"][slug]["tags"])
+                lat = cap["models"][slug]["latency_p50_ms"]
+                lat_s = f" latency={lat}ms" if lat is not None else ""
+                print(f"  {slug}: {tags}{lat_s}")
+        return 0
+
+    # show (default)
     entries = store.get("entries", {})
+    if args.json:
+        raw_models = fetch_gateway_models()
+        free_env = os.environ.get("BIFROST_MCP_FREE_PROVIDERS", "")
+        free_set = {p.strip() for p in free_env.split(",") if p.strip()}
+        cap = annotate_model_capabilities(raw_models, health_entries=entries, free_providers=free_set)
+        print(json.dumps({
+            "schema_version": store.get("schema_version", SCHEMA_VERSION),
+            "entries": entries,
+            "model_capabilities": cap,
+        }, indent=2))
+        return 0
     if not entries:
         print(f"No health records in {args.health}.")
         return 0
@@ -367,6 +504,13 @@ def main() -> int:
         src = entries[slug].get("source", "?")
         suffix = f" ({detail})" if detail else ""
         print(f"  {eff:8s} [{src:7s}] {slug}{suffix}")
+    # Compact capability summary at the bottom of human-readable show output.
+    raw_models = fetch_gateway_models()
+    free_env = os.environ.get("BIFROST_MCP_FREE_PROVIDERS", "")
+    free_set = {p.strip() for p in free_env.split(",") if p.strip()}
+    cap = annotate_model_capabilities(raw_models, health_entries=entries, free_providers=free_set)
+    if cap["models"]:
+        print(_capabilities_summary(cap))
     return 0
 
 
