@@ -40,6 +40,8 @@ install -m 644 "$REPO_DIR/presets/mcp/"*.json "$BIFROST_DIR/mcp-presets/"
 # 1. Install CLI scripts to $BIN_DIR (default ~/.local/bin, overridable via --prefix / PREFIX / BIFROST_BIN_DIR / AGENT_BIN_DIR)
 install -m 755 "$REPO_DIR/scripts/bifrost_health.py" "$BIN_DIR/bifrost_health.py"
 ln -sf "$BIN_DIR/bifrost_health.py" "$BIN_DIR/bifrost-health"
+install -m 755 "$REPO_DIR/scripts/bifrost_profiles.py" "$BIN_DIR/bifrost_profiles.py"
+ln -sf "$BIN_DIR/bifrost_profiles.py" "$BIN_DIR/bifrost-profiles"
 install -m 755 "$REPO_DIR/scripts/bifrost-mcp-server.py" "$BIN_DIR/bifrost-mcp-server"
 install -m 755 "$REPO_DIR/scripts/bifrost-mcp-http.py" "$BIN_DIR/bifrost-mcp-http"
 install -m 755 "$REPO_DIR/scripts/oauth-token-broker.py" "$BIN_DIR/bifrost-oauth-broker"

@@ -76,7 +76,7 @@ Merge the per-client snippets directly, or use an OSS cross-agent setup tool suc
 | Codex CLI / Desktop | Merge [clients/codex/config.snippet.toml](clients/codex/config.snippet.toml), run `bifrost-sync-codex-catalog`, and install `NO_PROXY` wrappers if needed ([clients/codex/README.md](clients/codex/README.md)) |
 | Claude Code | Merge [clients/claude-code/settings.example.json](clients/claude-code/settings.example.json) into `~/.claude/settings.json` |
 | Qwen Code CLI | Merge [clients/qwen-code/settings.example.json](clients/qwen-code/settings.example.json) into `~/.qwen/settings.json` ([clients/qwen-code/README.md](clients/qwen-code/README.md)) |
-| OpenCode / OpenChamber | Adapt [clients/opencode/opencode.example.json](clients/opencode/opencode.example.json) into `~/.config/opencode/opencode.json` and run `sync-ai-policy` for global `~/.config/opencode/AGENTS.md` ([clients/opencode/README.md](clients/opencode/README.md)) |
+| OpenCode / OpenChamber | Adapt [clients/opencode/opencode.example.json](clients/opencode/opencode.example.json) into `~/.config/opencode/opencode.json` and run `sync-ai-policy` for global `~/.config/opencode/AGENTS.md` ([clients/opencode/README.md](clients/opencode/README.md)). Lead sessions can start from [presets/openchamber/lead-brief.md](presets/openchamber/lead-brief.md) — a durable charter template with a mandatory `verify:` gate before `squad.accept` |
 | Antigravity / MCP clients | Merge [clients/antigravity/mcp_config.example.json](clients/antigravity/mcp_config.example.json) and replace `$HOME` with your absolute home path |
 
 ## Repository layout
@@ -84,11 +84,11 @@ Merge the per-client snippets directly, or use an OSS cross-agent setup tool suc
 | Path | Purpose |
 |---|---|
 | `bifrost/` | Gateway config template and `NO_PROXY` launcher script |
-| `presets/` | Vendor-neutral protocol templates, domain MCP presets (`presets/mcp/`), and review guardrail preset |
+| `presets/` | Vendor-neutral protocol templates, domain MCP presets (`presets/mcp/`), review guardrail preset, and the OpenChamber Lead charter template (`presets/openchamber/lead-brief.md`) |
 | `examples/` | Generic and named provider templates, replaceable gateway configs (`examples/gateways/`), workstation policy profile, starter policy, `roles.json`, Promptfoo evals, and MCP/sleep-loop recipes (`examples/recipes/sleep-loop-worker.sh`) |
 | `skills/` | Portable `agentskills.io` skill (`skills/model-council/SKILL.md`) for multi-family council & prompt-cache discipline |
 | `clients/` | Per-client configuration snippets and wrappers (`codex`, `claude-code`, `qwen-code`, `opencode`, `antigravity`) |
-| `scripts/` | Stdlib Python tools (`bifrost-mcp-server`, `bifrost-mcp-http`, `oauth-token-broker`, `probe-models`, `sync-codex-catalog`, `sync-roles`, `sync-ai-policy`, `doctor`) |
+| `scripts/` | Stdlib Python tools (`bifrost-mcp-server`, `bifrost-mcp-http`, `oauth-token-broker`, `probe-models`, `bifrost_health`, `bifrost_profiles`, `sync-codex-catalog`, `sync-roles`, `sync-ai-policy`, `doctor`) |
 | `systemd/` | User service and catalog sync timer templates |
 | `tests/` | Synthetic unittest suite (`python3 -W error -m unittest`) |
 

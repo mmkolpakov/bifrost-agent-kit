@@ -2,6 +2,16 @@
 
 All notable changes to `bifrost-agent-kit` are documented in this file.
 
+## [2.5.2] - 2026-12-31
+
+### Added
+- **OpenChamber Lead brief template (`presets/openchamber/lead-brief.md`):** reusable Russian charter for durable Lead sessions with a mandatory `## Verifier gate (обязательно)` section — every worker task carries `verify: <shell-команда>`, `squad.accept` requires a fresh exit-0 or `aek verify` FRESH+PASS result, missing/UNVERIFIED/STALE/FAIL goes to `squad.rework`.
+- **Observed model profiles (`scripts/bifrost_profiles.py`, `bifrost-profiles`):** read-only aggregation of Bifrost `logs.db` into per-(provider, model) `requests`, `success_rate`, `latency_p50_ms`, `latency_p95_ms`, `cache_hit_ratio`, and `errors`, written atomically to `~/.cache/bifrost/profiles.json` (`--hours`, `--logs-db`, `--out`, `--json`).
+
+### Changed
+- `install.sh` now installs `bifrost_profiles.py` / `bifrost-profiles`; README documents the Lead brief template and profiles tool.
+- `SERVER_VERSION = "2.5.2"`.
+
 ## [2.5.0] - 2026-12-31
 
 ### Added
