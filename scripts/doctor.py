@@ -497,6 +497,68 @@ def evaluate_slo_window(
     }
 
 
+def check_antigravity_quota(accounts_path: str | None = None, *, emit: bool = True) -> list[str]:
+    """Read non-secret cachedQuota from opencode-antigravity-auth if present."""
+    candidates: list[str] = []
+    if accounts_path:
+        candidates.append(os.path.expanduser(accounts_path))
+    else:
+        for env_key, suffix in (
+            ("AGY_ACCOUNTS_PATH", ""),
+            ("OPENCODE_CONFIG_DIR", "antigravity-accounts.json"),
+            ("XDG_CONFIG_HOME", os.path.join("opencode", "antigravity-accounts.json")),
+        ):
+            val = os.environ.get(env_key, "").strip()
+            if val:
+                candidates.append(os.path.join(os.path.expanduser(val), suffix) if suffix else os.path.expanduser(val))
+        candidates.append(os.path.expanduser("~/.config/opencode/antigravity-accounts.json"))
+    target = next((p for p in candidates if p and os.path.isfile(p)), "")
+    if not target:
+        return []
+    lines: list[str] = []
+    try:
+        with open(target, encoding="utf-8") as fh:
+            doc = json.load(fh)
+        accounts = doc.get("accounts") if isinstance(doc, dict) else None
+        if not isinstance(accounts, list) or not accounts:
+            return []
+        enabled = [a for a in accounts if isinstance(a, dict) and a.get("enabled") is not False]
+        if not enabled:
+            return []
+        idx = doc.get("activeIndex") if isinstance(doc.get("activeIndex"), int) else 0
+        primary = accounts[idx] if 0 <= idx < len(accounts) and accounts[idx].get("enabled") is not False else enabled[0]
+        cq = primary.get("cachedQuota") if isinstance(primary.get("cachedQuota"), dict) else {}
+        if not cq:
+            return []
+        now_ms = int(time.time() * 1000)
+        upd_ms = primary.get("cachedQuotaUpdatedAt")
+        age_str = f"{max(0, round((now_ms - upd_ms) / 60000))}m ago" if isinstance(upd_ms, (int, float)) else "unknown age"
+        rl = primary.get("rateLimitResetTimes") if isinstance(primary.get("rateLimitResetTimes"), dict) else {}
+        active_429 = sum(1 for v in rl.values() if isinstance(v, (int, float)) and v > now_ms)
+        parts: list[str] = []
+        low = False
+        for gname, ginfo in sorted(cq.items()):
+            if not isinstance(ginfo, dict):
+                continue
+            rem = ginfo.get("remainingFraction")
+            rst = ginfo.get("resetTime") or ginfo.get("remainingFractionResetTime") or "?"
+            if isinstance(rem, (int, float)):
+                pct = rem * 100.0
+                if pct < 15.0:
+                    low = True
+                parts.append(f"{gname}={pct:.1f}% (reset {rst})")
+        if parts:
+            tag = "WARN" if (low or active_429 > 0) else "OK"
+            cd_note = f", active_429={active_429}" if active_429 else ""
+            lines.append(f"[{tag}] Antigravity quota ({age_str}{cd_note}): " + "; ".join(parts))
+    except Exception as exc:
+        lines.append(f"[WARN] Could not read Antigravity cachedQuota: {exc}")
+    if emit:
+        for line in lines:
+            print(line)
+    return lines
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Health, permissions, gateway, SLO, and cache diagnostics for Bifrost.")
     ap.add_argument("--slo-hours", type=int, default=24, help="Trailing SLO lookback window in hours (default: 24).")
@@ -615,6 +677,7 @@ def main(argv: list[str] | None = None) -> int:
 
     health_path = os.path.expanduser(os.environ.get("BIFROST_HEALTH_PATH", "~/.cache/bifrost/health.json"))
     check_runtime_health(health_path)
+    check_antigravity_quota()
 
     for w in check_provider_reachability(os.path.join(BIFROST_DIR, "config.json")):
         print(f"[WARN] {w}")

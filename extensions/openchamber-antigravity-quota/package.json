@@ -1,0 +1,34 @@
+{
+  "name": "@mmkolpakov/openchamber-antigravity-quota",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Adaptive OpenChamber usage/quota provider reading opencode-antigravity-auth cachedQuota (zero-dep, read-only, zero secrets)",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "openchamber": {
+    "apiVersion": 1,
+    "engines": {
+      "openchamber": ">=2.10.0"
+    },
+    "contributes": {
+      "panel": {
+        "id": "antigravity-quota",
+        "name": "Antigravity Quota",
+        "icon": "sparkles"
+      },
+      "quota": {
+        "providers": []
+      },
+      "service": {
+        "entry": "service/main.js",
+        "runtime": "host",
+        "provides": [
+          "quota"
+        ]
+      }
+    }
+  }
+}
