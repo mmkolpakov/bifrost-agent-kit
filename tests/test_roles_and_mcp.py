@@ -1521,6 +1521,26 @@ class TestMegaSessionTimeoutsAndQuorum(unittest.TestCase):
             ev_lines = [json.loads(l) for l in ev_p.read_text(encoding="utf-8").splitlines() if l.strip()]
             self.assertEqual(ev_lines[-1]["event"], "budget_paused")
 
+            # $0-quota / local providers must remain callable even when paid rolling 24h spend >= cap
+            with mock.patch.dict(
+                os.environ,
+                {"BIFROST_LOGS_DB_PATH": str(db_p), "BIFROST_MCP_DAILY_BUDGET_USD": "5.0"},
+                clear=False,
+            ):
+                mcp_server._check_daily_budget_guard("architect", "codex-sale/gpt-6.3-astra")
+                mcp_server._check_daily_budget_guard(None, "local/qwen-coder")
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "BIFROST_LOGS_DB_PATH": str(db_p),
+                    "BIFROST_MCP_DAILY_BUDGET_USD": "5.0",
+                    "BIFROST_MCP_FREE_PROVIDERS": "",
+                },
+                clear=False,
+            ):
+                with self.assertRaises(mcp_server.BudgetExceededError):
+                    mcp_server._check_daily_budget_guard("architect", "codex-sale/gpt-6.3-astra")
+
             # Corrupt DB must fail CLOSED (BudgetExceededError), never fail open
             bad_db = Path(tmp) / "corrupt.db"
             bad_db.write_bytes(b"not a sqlite file")

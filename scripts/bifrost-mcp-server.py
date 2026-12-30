@@ -282,6 +282,24 @@ def _query_rolling_24h_spend(logs_db_path: str | None = None) -> float | None:
                 pass
 
 
+_DEFAULT_FREE_PROVIDERS = "codex-sale,local"
+
+
+def _is_zero_cost_model(model: str) -> bool:
+    """Return True if model belongs to a $0-quota / local provider exempt from USD budget pause."""
+    raw = os.environ.get("BIFROST_MCP_FREE_PROVIDERS")
+    if raw is None:
+        raw = _DEFAULT_FREE_PROVIDERS
+    free_provs = {p.strip().lower() for p in raw.split(",") if p.strip()}
+    if not free_provs:
+        return False
+    m = (model or "").strip().lower()
+    if "/" not in m:
+        return False
+    prov = m.split("/", 1)[0]
+    return prov in free_provs
+
+
 def _check_daily_budget_guard(role: str | None, model: str) -> None:
     raw = os.environ.get("BIFROST_MCP_DAILY_BUDGET_USD", "").strip()
     if not raw:
@@ -291,6 +309,8 @@ def _check_daily_budget_guard(role: str | None, model: str) -> None:
     except ValueError:
         return
     if cap <= 0.0:
+        return
+    if _is_zero_cost_model(model):
         return
     try:
         spent = _query_rolling_24h_spend()
@@ -305,7 +325,7 @@ def _check_daily_budget_guard(role: str | None, model: str) -> None:
         _emit_mcp_event("budget_paused", role=role, model=model, spent_usd=round(spent, 4), cap_usd=cap)
         raise BudgetExceededError(
             f"[budget-paused] Rolling 24h spend ${spent:.4f} >= cap ${cap:.2f} "
-            f"(BIFROST_MCP_DAILY_BUDGET_USD); hard-pausing call to prevent runaway overnight spend."
+            f"(BIFROST_MCP_DAILY_BUDGET_USD, model={model}); hard-pausing paid call to prevent runaway spend."
         )
 
 
