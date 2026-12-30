@@ -597,6 +597,19 @@ def main(argv: list[str] | None = None) -> int:
                 bg = conn.execute("SELECT COUNT(*) FROM governance_budgets").fetchone()[0]
                 rr = conn.execute("SELECT COUNT(*) FROM routing_rules").fetchone()[0]
                 print(f"[OK]   Bifrost governance: {po} pricing overrides, {bg} budgets, {rr} routing rules")
+                try:
+                    unbudgeted = [
+                        r[0]
+                        for r in conn.execute(
+                            "SELECT name FROM config_providers "
+                            "WHERE (budget_id IS NULL OR trim(budget_id) = '') "
+                            "AND lower(name) NOT IN ('local', 'ollama') ORDER BY name"
+                        ).fetchall()
+                    ]
+                    if unbudgeted:
+                        print(f"[WARN] Unbudgeted provider(s) in config.db (no daily cap): {', '.join(unbudgeted)}")
+                except sqlite3.OperationalError:
+                    pass
         except Exception as e:
             print(f"[WARN] Could not read config.db: {e}")
 
@@ -640,16 +653,43 @@ def main(argv: list[str] | None = None) -> int:
             with sqlite3.connect(f"file:{logs_db}?mode=ro", uri=True, timeout=5.0) as conn:
                 rows = conn.execute(
                     "SELECT provider, model, COUNT(*), "
-                    "COALESCE(SUM(prompt_tokens), 0), COALESCE(SUM(cached_read_tokens), 0) "
+                    "COALESCE(SUM(prompt_tokens), 0), COALESCE(SUM(cached_read_tokens), 0), "
+                    "COALESCE(SUM(cost), 0.0) "
                     "FROM logs WHERE model != '' AND status='success' "
                     "AND timestamp >= datetime('now', '-7 days') "
                     "GROUP BY provider, model ORDER BY COUNT(*) DESC LIMIT 12"
                 ).fetchall()
+                mcp_rows = conn.execute(
+                    "SELECT provider, model, COUNT(*), "
+                    "COALESCE(SUM(prompt_tokens), 0), COALESCE(SUM(cached_read_tokens), 0), "
+                    "COALESCE(SUM(cost), 0.0) "
+                    "FROM logs WHERE model != '' AND status='success' "
+                    "AND user_agent LIKE 'bifrost-mcp/%' "
+                    "AND timestamp >= datetime('now', '-7 days') "
+                    "GROUP BY provider, model ORDER BY COUNT(*) DESC LIMIT 8"
+                ).fetchall()
+                total_usd_row = conn.execute(
+                    "SELECT COALESCE(SUM(cost), 0.0) FROM logs "
+                    "WHERE model != '' AND timestamp >= datetime('now', '-7 days')"
+                ).fetchone()
+            total_7d_usd = float(total_usd_row[0]) if total_usd_row else 0.0
             if rows:
-                print("\n=== 7-day cache summary (top 12) ===")
-                for prov, mod, cnt, ptok, ctok in rows:
+                print(f"\n=== 7-day cache & spend summary (top 12, total=${total_7d_usd:.2f}) ===")
+                for prov, mod, cnt, ptok, ctok, usd in rows:
                     pct = (ctok / ptok * 100.0) if ptok else 0.0
-                    print(f"  {prov:20s} {mod:36s} calls={cnt:4d} in={ptok:11,d} cached={ctok:11,d} ({pct:5.1f}%)")
+                    share = (usd / total_7d_usd * 100.0) if total_7d_usd > 0 else 0.0
+                    print(
+                        f"  {prov:20s} {mod:32s} calls={cnt:4d} in={ptok:11,d} "
+                        f"cached={ctok:11,d} ({pct:5.1f}%) ${usd:7.2f} ({share:4.1f}%)"
+                    )
+            if mcp_rows:
+                print("\n=== 7-day MCP council cache summary (bifrost-mcp/* only) ===")
+                for prov, mod, cnt, ptok, ctok, usd in mcp_rows:
+                    pct = (ctok / ptok * 100.0) if ptok else 0.0
+                    print(
+                        f"  {prov:20s} {mod:32s} calls={cnt:4d} in={ptok:10,d} "
+                        f"cached={ctok:10,d} ({pct:5.1f}%) ${usd:6.3f}"
+                    )
         except Exception as e:
             print(f"[WARN] Could not read logs.db: {e}")
 

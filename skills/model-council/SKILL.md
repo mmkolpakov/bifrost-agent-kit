@@ -11,7 +11,9 @@ Use this skill when running cross-family code/architecture disprover reviews, co
 
 1. **Parallel Disprover / Council (`compare_models`):**
    - Pass abstract `roles` (e.g. `["architect", "critic"]` or `["architect", "editor"]`) instead of hardcoded model slugs so automatic fallbacks and family independence metrics apply.
-   - Pass shared static files via `cache_prefix_files: ["path/to/spec.md", "path/to/diff.patch"]` with a stable `thread_id` (and `cache_ttl: "1h"` on waves >5m apart) so parallel subagents share byte-identical prompt caches.
+   - **Oracle first, Disprover second:** when a deterministic oracle exists (tests, compiler, mutation score, live probe), run the oracle first and use 1–2 strong Disprovers instead of 5 overlapping prose critics.
+   - **Cache discipline:** pass shared static files via `cache_prefix_files` + stable `thread_id` (and `cache_ttl: "1h"` on multi-round waves >5m apart). **Avoid** attaching `cache_prefix` to genuinely one-shot unrepeated calls (pays +25% write premium for 0 reads).
+   - **Precision tiering:** use `$0`/cheap families for routine exploration, coding, and first-pass verification; reserve expensive frontier roles (`editor`) for bounded high-stakes final censors and architectural arbitration inside configured daily budgets (`BIFROST_MCP_DAILY_BUDGET_USD`; `$0` providers via `BIFROST_MCP_FREE_PROVIDERS` remain exempt).
    - Check the returned header `[quorum: status=... quorum_met=true ... receipt_id=q_... transport=mcp-stdio|mcp-http]`. Never treat `quorum_met=false` (`INCONCLUSIVE`) as `PASS`.
 2. **Single-Role Call (`ask_model`) & Detached Jobs (`poll_job`):**
    - Omit `max_tokens` by default on reasoning roles; keep timeout `>= 300s`.

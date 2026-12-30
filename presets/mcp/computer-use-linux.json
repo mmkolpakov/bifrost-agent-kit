@@ -1,0 +1,13 @@
+{
+  "description": "Linux desktop GUI observation & AT-SPI automation MCP server (X11/Wayland).",
+  "mcpServers": {
+    "computer-use-linux": {
+      "command": "$HOME/.local/share/mise/shims/computer-use-linux",
+      "args": ["mcp"],
+      "env": {
+        "DISPLAY": ":10.0",
+        "XDG_RUNTIME_DIR": "/run/user/1000"
+      }
+    }
+  }
+}

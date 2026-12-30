@@ -1,0 +1,15 @@
+{
+  "description": "Persistent CAD modeling & measurement MCP server for build123d (headless EGL software rendering).",
+  "mcpServers": {
+    "build123d": {
+      "command": "$HOME/.local/bin/build123d-mcp",
+      "args": [],
+      "env": {
+        "NO_PROXY": "127.0.0.1,localhost,::1",
+        "no_proxy": "127.0.0.1,localhost,::1",
+        "VTK_DEFAULT_OPENGL_WINDOW": "vtkEGLRenderWindow",
+        "LIBGL_ALWAYS_SOFTWARE": "1"
+      }
+    }
+  }
+}

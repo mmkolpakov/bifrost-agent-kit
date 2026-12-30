@@ -2795,6 +2795,8 @@ def tool_ask_model(args: dict[str, Any]) -> str:
     def _exec_all_candidates() -> str:
         last_exc: Exception | None = None
         for idx, cand_model in enumerate(candidates):
+            # Enforce daily USD budget per candidate (prevents $0 primary -> paid fallback bypass)
+            _check_daily_budget_guard(used_role, cand_model)
             try:
                 if thread_id:
                     with _get_thread_key_lock(thread_id, cand_model):

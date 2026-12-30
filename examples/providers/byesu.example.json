@@ -36,9 +36,7 @@
           "value": "env.BYESU_API_KEY",
           "models": [
             "grok-4.7",
-            "gemini-4-carbon",
-            "qwen4-max",
-            "minimax-m4"
+            "gemini-4-carbon"
           ],
           "weight": 1
         }
@@ -97,6 +95,18 @@
         }
       }
     }
+  },
+  "governance": {
+    "budgets": [
+      { "id": "budget-byesu-daily", "max_limit": 5.0, "reset_duration": "1d" },
+      { "id": "budget-byesu-chat-daily", "max_limit": 5.0, "reset_duration": "1d" },
+      { "id": "budget-byesu-anthropic-daily", "max_limit": 25.0, "reset_duration": "1d" }
+    ],
+    "providers": [
+      { "name": "byesu", "budget_id": "budget-byesu-daily", "ignore_provider_cost": true },
+      { "name": "byesu-chat", "budget_id": "budget-byesu-chat-daily", "ignore_provider_cost": true },
+      { "name": "byesu-anthropic", "budget_id": "budget-byesu-anthropic-daily", "ignore_provider_cost": true }
+    ]
   },
   "routing_rules": [
     {

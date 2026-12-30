@@ -1,0 +1,15 @@
+{
+  "description": "Local stdio MCP bridge to Bifrost gateway with fail-closed daily budget guard and $0-provider exemption.",
+  "mcpServers": {
+    "bifrost-models": {
+      "command": "$HOME/.local/bin/bifrost-mcp-server",
+      "args": [],
+      "env": {
+        "NO_PROXY": "127.0.0.1,localhost,::1",
+        "no_proxy": "127.0.0.1,localhost,::1",
+        "BIFROST_MCP_DAILY_BUDGET_USD": "25",
+        "BIFROST_MCP_FREE_PROVIDERS": "codex-sale,local"
+      }
+    }
+  }
+}

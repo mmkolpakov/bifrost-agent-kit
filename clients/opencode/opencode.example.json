@@ -1,7 +1,7 @@
 {
   "$schema": "https://opencode.ai/config.json",
-  "model": "bifrost-anthropic/anthropic-primary/replace-with-claude-model",
-  "small_model": "bifrost-openai/openai-primary/replace-with-fast-model",
+  "model": "bifrost-openai-responses/codex-sale/gpt-6.3-astra",
+  "small_model": "bifrost-openai/codex-sale/deepseek-v4.1-flash",
   "compaction": {
     "auto": true,
     "background": true,
@@ -16,11 +16,27 @@
       "name": "Bifrost Anthropic",
       "options": {
         "baseURL": "http://127.0.0.1:8088/anthropic/v1",
-        "apiKey": "local-bifrost"
+        "apiKey": "local-bifrost",
+        "modelsDiscovery": {
+          "enabled": true,
+          "endpoint": "/openai/v1/models",
+          "modelInfoFormat": "models.dev",
+          "smartModelName": true,
+          "models": {
+            "includeBy": [{ "field": "id", "match": "^(byesu|quanteex|jetapi)-anthropic/claude-" }],
+            "excludeBy": [{ "field": "id", "match": "(dedicated|enterprise|claude-3|claude-fable|opus-5-5)" }]
+          }
+        }
       },
       "models": {
-        "anthropic-primary/replace-with-claude-model": {
-          "name": "Claude (via Bifrost)",
+        "byesu-anthropic/claude-opus-5-6": {
+          "name": "Claude Opus 5.6 (Byesu)",
+          "cost": {
+            "input": 0.80,
+            "output": 4.00,
+            "cache_read": 0.04,
+            "cache_write": 1.00
+          },
           "limit": {
             "context": 1000000,
             "input": 872000,
@@ -41,24 +57,34 @@
         "apiKey": "local-bifrost"
       },
       "models": {
-        "openai-primary/replace-with-model-id": {
-          "name": "OpenAI-Compatible Model (via Bifrost)",
+        "codex-sale/deepseek-v4.1-flash": {
+          "name": "DeepSeek V4.1 Flash (Codex-Sale)",
+          "cost": {
+            "input": 0.0,
+            "output": 0.0,
+            "cache_read": 0.0,
+            "cache_write": 0.0
+          },
           "limit": {
-            "context": 1000000,
-            "input": 872000,
-            "output": 128000
+            "context": 512000,
+            "output": 16384
           },
           "modalities": {
             "input": ["text", "image"],
             "output": ["text"]
           }
         },
-        "openai-primary/replace-with-fast-model": {
-          "name": "Fast Utility Model (via Bifrost)",
+        "jetapi/qwen4-max": {
+          "name": "Qwen 4 Max (JetAPI)",
+          "cost": {
+            "input": 0.0733,
+            "output": 0.0733,
+            "cache_read": 0.0073,
+            "cache_write": 0.0733
+          },
           "limit": {
-            "context": 1000000,
-            "input": 868928,
-            "output": 131072
+            "context": 512000,
+            "output": 32768
           },
           "modalities": {
             "input": ["text", "image"],
@@ -72,15 +98,30 @@
       "name": "Bifrost OpenAI Responses (GPT)",
       "options": {
         "baseURL": "http://127.0.0.1:8088/openai/v1",
-        "apiKey": "local-bifrost"
+        "apiKey": "local-bifrost",
+        "modelsDiscovery": {
+          "enabled": true,
+          "endpoint": "/openai/v1/models",
+          "modelInfoFormat": "models.dev",
+          "smartModelName": true,
+          "models": {
+            "includeBy": [{ "field": "id", "match": "^codex-sale/gpt-" }],
+            "excludeBy": [{ "field": "id", "match": "(dedicated|enterprise|image|transcrib|audio|tts|realtime)" }]
+          }
+        }
       },
       "models": {
-        "openai-primary/replace-with-gpt-model": {
-          "name": "GPT Model (via Bifrost Responses API)",
+        "codex-sale/gpt-6.3-astra": {
+          "name": "GPT 6.3 Astra (Codex-Sale)",
+          "cost": {
+            "input": 0.0,
+            "output": 0.0,
+            "cache_read": 0.0,
+            "cache_write": 0.0
+          },
           "limit": {
-            "context": 1000000,
-            "input": 872000,
-            "output": 128000
+            "context": 272000,
+            "output": 32768
           },
           "modalities": {
             "input": ["text", "image"],
@@ -99,7 +140,9 @@
       "enabled": true,
       "environment": {
         "NO_PROXY": "127.0.0.1,localhost,::1",
-        "no_proxy": "127.0.0.1,localhost,::1"
+        "no_proxy": "127.0.0.1,localhost,::1",
+        "BIFROST_MCP_DAILY_BUDGET_USD": "25",
+        "BIFROST_MCP_FREE_PROVIDERS": "codex-sale,local"
       }
     }
   }

@@ -1541,6 +1541,31 @@ class TestMegaSessionTimeoutsAndQuorum(unittest.TestCase):
                 with self.assertRaises(mcp_server.BudgetExceededError):
                     mcp_server._check_daily_budget_guard("architect", "codex-sale/gpt-6.3-astra")
 
+            # Fallback bypass regression: $0 primary failing transiently -> paid fallback MUST still be blocked by cap
+            paid_called = False
+
+            def transient_then_paid(model, *_a, **_kw):
+                nonlocal paid_called
+                if str(model).startswith("codex-sale/"):
+                    raise TimeoutError("transient upstream timeout on codex-sale")
+                paid_called = True
+                return ("ok", {}, "stop")
+
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {"BIFROST_LOGS_DB_PATH": str(db_p), "BIFROST_MCP_DAILY_BUDGET_USD": "5.0"},
+                    clear=False,
+                ),
+                mock.patch.object(mcp_server, "_resolve_role_fallbacks", return_value=["gw-anthropic/claude-opus-5-6"]),
+                mock.patch.object(mcp_server, "_call_responses", side_effect=transient_then_paid),
+                mock.patch.object(mcp_server, "_call_chat", side_effect=transient_then_paid),
+                mock.patch.object(mcp_server, "_call_anthropic", side_effect=transient_then_paid),
+            ):
+                with self.assertRaises(mcp_server.BudgetExceededError):
+                    mcp_server.tool_ask_model({"model": "codex-sale/gpt-6.3-astra", "prompt": "hi"})
+            self.assertFalse(paid_called)
+
             # Corrupt DB must fail CLOSED (BudgetExceededError), never fail open
             bad_db = Path(tmp) / "corrupt.db"
             bad_db.write_bytes(b"not a sqlite file")
