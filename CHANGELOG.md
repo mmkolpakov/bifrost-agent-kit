@@ -2,6 +2,22 @@
 
 All notable changes to `bifrost-agent-kit` are documented in this file.
 
+## [2.5.0] - 2026-12-31
+
+### Added
+- **OpenChamber Antigravity quota extension (`extensions/openchamber-antigravity-quota/`):** read-only host service + panel contributing a `quota` provider from `opencode-antigravity-auth` `cachedQuota` (zero secrets, zero deps), plus a `bifrost-doctor` quota readout.
+- **MCP presets** for `build123d` and `computer-use-linux`, and provider examples with cost metadata (`byesu`, `codex-sale`).
+
+### Changed
+- **Skills guardrail (`presets/skills/AGENTS-skills-guardrail.md`):** replaced numeric/tool-list heuristics with principles-only proportionate verification, risk-adaptive routing, release-train rule, standard verification tools, and the no-OS-lock rule.
+- **OpenCode template (`clients/opencode/opencode.example.json`):** specialist agents marked `mode: "subagent"`, `jetapi/kimi-k3.1-pro` cost metadata, and the `mcp` section migrated to the OpenCode v2 `mcp.servers.<name>` shape (`disabled` flag; the flat `mcp.<name>` form is deprecated upstream).
+- **`BIFROST_MCP_DAILY_BUDGET_USD` now counts only MCP-originated spend** (`logs.user_agent LIKE 'bifrost-mcp/%'`), so unrelated gateway traffic (OpenChamber/Lead sessions) cannot pause the council; gateway-wide caps stay in Bifrost `governance_budgets`. Legacy `logs` tables without `user_agent` still count all rows. `$0`-quota/local providers remain exempt (`BIFROST_MCP_FREE_PROVIDERS`), enforced per candidate (including paid fallbacks).
+- **`bifrost_status`:** MCP-vs-session cache stats are reported separately.
+
+### Fixed
+- **Closed SQLite connections** in `doctor.py`, `bifrost-mcp-server.py` (`bifrost_status`), and tests (`with sqlite3.connect(...)` only commits, it does not close) — no `ResourceWarning` under Python 3.14.
+- **Quota extension test (`tests/test_antigravity_quota.py`):** skipped when `node` is not on `PATH` (instead of `FileNotFoundError`), 15 s readiness deadline that fails fast with exit code + stderr, subprocess pipes closed, environment inherited (mise shims keep working).
+
 ## [2.4.1] - 2026-12-29
 
 ### Changed

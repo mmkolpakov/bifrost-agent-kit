@@ -6,6 +6,7 @@ from __future__ import annotations
 import base64
 from collections import OrderedDict
 import concurrent.futures
+import contextlib
 import datetime as _dt
 import hashlib
 import http.client
@@ -150,7 +151,7 @@ CHAT_PROVIDERS = {
 }
 
 SERVER_NAME = "bifrost-models"
-SERVER_VERSION = "2.4.0"
+SERVER_VERSION = "2.5.0"
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
 DEFAULT_DETACH_AFTER_S = 230.0
 MAX_DETACH_AFTER_S = 290.0
@@ -263,15 +264,23 @@ def _emit_mcp_event(event: str, **fields: Any) -> None:
 
 
 def _query_rolling_24h_spend(logs_db_path: str | None = None) -> float | None:
+    """Sum rolling-24h spend of this MCP's own calls (`user_agent` starting with `bifrost-mcp/`).
+
+    Scoped to MCP-originated rows so unrelated gateway traffic (OpenChamber/Lead sessions) cannot
+    pause the council; gateway-wide caps belong to Bifrost `governance_budgets`. Legacy `logs`
+    tables without a `user_agent` column fall back to counting all rows.
+    """
     db_path = os.path.expanduser(logs_db_path or os.environ.get("BIFROST_LOGS_DB_PATH") or BIFROST_LOGS_DB_PATH)
     if not os.path.isfile(db_path):
         return None
     con = None
     try:
         con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
+        cols = {str(r[1]) for r in con.execute("PRAGMA table_info(logs)").fetchall()}
+        scope = " AND user_agent LIKE 'bifrost-mcp/%'" if "user_agent" in cols else ""
         row = con.execute(
             "SELECT COALESCE(SUM(COALESCE(cost, 0.0)), 0.0) FROM logs "
-            "WHERE datetime(substr(replace(timestamp, 'T', ' '), 1, 19)) >= datetime('now', '-1 day')"
+            "WHERE datetime(substr(replace(timestamp, 'T', ' '), 1, 19)) >= datetime('now', '-1 day')" + scope
         ).fetchone()
         return float(row[0]) if row and row[0] is not None else 0.0
     finally:
@@ -3023,7 +3032,7 @@ def tool_bifrost_status(args: dict[str, Any]) -> str:
 
     lines.extend(["", "Budgets:"])
     try:
-        with _ro_sqlite_connect(BIFROST_CONFIG_DB) as conn:
+        with contextlib.closing(_ro_sqlite_connect(BIFROST_CONFIG_DB)) as conn:
             rows = conn.execute("SELECT id, current_usage, max_limit, reset_duration, last_reset FROM governance_budgets ORDER BY id").fetchall()
         for bid, u, lim, dur, lr in rows or []:
             u, lim = float(u or 0), float(lim or 0)
@@ -3036,7 +3045,7 @@ def tool_bifrost_status(args: dict[str, Any]) -> str:
 
     lines.extend(["", f"Usage (last {days} day(s)):"])
     try:
-        with _ro_sqlite_connect(BIFROST_LOGS_DB) as conn:
+        with contextlib.closing(_ro_sqlite_connect(BIFROST_LOGS_DB)) as conn:
             rows = conn.execute(
                 "SELECT provider, model, COUNT(*), COALESCE(SUM(prompt_tokens), 0), "
                 "COALESCE(SUM(cached_read_tokens), 0), COALESCE(SUM(completion_tokens), 0), COALESCE(SUM(cost), 0.0) "
@@ -3058,7 +3067,7 @@ def tool_bifrost_status(args: dict[str, Any]) -> str:
                     model_roles_map.setdefault(slug, []).append(str(rname))
         unique_model_to_role = {slug: rns[0] for slug, rns in model_roles_map.items() if len(rns) == 1}
 
-        with _ro_sqlite_connect(BIFROST_LOGS_DB) as conn:
+        with contextlib.closing(_ro_sqlite_connect(BIFROST_LOGS_DB)) as conn:
             cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(logs)").fetchall()}
             has_tools_col = "tool_call_names" in cols
             t_expr = "tool_call_names" if has_tools_col else "''"

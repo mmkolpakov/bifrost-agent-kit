@@ -395,7 +395,7 @@ class TestAntiGamingAndProvenance(unittest.TestCase):
             self.assertEqual(oc_targets, [str(oc_home / ".config" / "opencode" / "AGENTS.md")])
             oc_tpl = json.loads((REPO_ROOT / "clients" / "opencode" / "opencode.example.json").read_text(encoding="utf-8"))
             self.assertIn("compaction", oc_tpl)
-            self.assertIn("bifrost-models", oc_tpl.get("mcp", {}))
+            self.assertIn("bifrost-models", oc_tpl.get("mcp", {}).get("servers", {}))
 
             # 4) Disprover regressions:
             # 4a) Missing guardrail fragment & invalid explicit workstation fail closed

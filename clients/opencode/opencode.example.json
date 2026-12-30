@@ -176,17 +176,18 @@
     }
   },
   "mcp": {
-    "bifrost-models": {
-      "type": "local",
-      "command": [
-        "$HOME/.local/bin/bifrost-mcp-server"
-      ],
-      "enabled": true,
-      "environment": {
-        "NO_PROXY": "127.0.0.1,localhost,::1",
-        "no_proxy": "127.0.0.1,localhost,::1",
-        "BIFROST_MCP_DAILY_BUDGET_USD": "25",
-        "BIFROST_MCP_FREE_PROVIDERS": "codex-sale,local"
+    "servers": {
+      "bifrost-models": {
+        "type": "local",
+        "command": [
+          "$HOME/.local/bin/bifrost-mcp-server"
+        ],
+        "environment": {
+          "NO_PROXY": "127.0.0.1,localhost,::1",
+          "no_proxy": "127.0.0.1,localhost,::1",
+          "BIFROST_MCP_DAILY_BUDGET_USD": "25",
+          "BIFROST_MCP_FREE_PROVIDERS": "codex-sale,local"
+        }
       }
     }
   }

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import re
@@ -307,7 +308,7 @@ def check_recent_auth_billing_errors(logs_db: str, *, hours: int = 24) -> list[s
     if not os.path.isfile(logs_db):
         return []
     try:
-        with sqlite3.connect(f"file:{logs_db}?mode=ro", uri=True, timeout=5.0) as conn:
+        with contextlib.closing(sqlite3.connect(f"file:{logs_db}?mode=ro", uri=True, timeout=5.0)) as conn:
             cols = {row[1] for row in conn.execute("PRAGMA table_info(logs)").fetchall()}
             if not cols or "provider" not in cols or "timestamp" not in cols:
                 return []
@@ -404,7 +405,7 @@ def evaluate_slo_window(
     long_ctx_cache_warn_pct: float = 30.0,
 ) -> dict[str, Any]:
     """Compute read-only SLO metrics from logs.db over the trailing `hours` window."""
-    with sqlite3.connect(f"file:{logs_db}?mode=ro", uri=True, timeout=5.0) as conn:
+    with contextlib.closing(sqlite3.connect(f"file:{logs_db}?mode=ro", uri=True, timeout=5.0)) as conn:
         cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(logs)").fetchall()}
         ua_expr = "user_agent" if "user_agent" in cols else "''"
         rows = conn.execute(
@@ -654,7 +655,7 @@ def main(argv: list[str] | None = None) -> int:
     cfg_db = os.path.join(BIFROST_DIR, "config.db")
     if os.path.isfile(cfg_db):
         try:
-            with sqlite3.connect(f"file:{cfg_db}?mode=ro", uri=True) as conn:
+            with contextlib.closing(sqlite3.connect(f"file:{cfg_db}?mode=ro", uri=True)) as conn:
                 po = conn.execute("SELECT COUNT(*) FROM governance_pricing_overrides").fetchone()[0]
                 bg = conn.execute("SELECT COUNT(*) FROM governance_budgets").fetchone()[0]
                 rr = conn.execute("SELECT COUNT(*) FROM routing_rules").fetchone()[0]
@@ -713,7 +714,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[WARN] Could not evaluate SLO window from logs.db: {e}")
 
         try:
-            with sqlite3.connect(f"file:{logs_db}?mode=ro", uri=True, timeout=5.0) as conn:
+            with contextlib.closing(sqlite3.connect(f"file:{logs_db}?mode=ro", uri=True, timeout=5.0)) as conn:
                 rows = conn.execute(
                     "SELECT provider, model, COUNT(*), "
                     "COALESCE(SUM(prompt_tokens), 0), COALESCE(SUM(cached_read_tokens), 0), "

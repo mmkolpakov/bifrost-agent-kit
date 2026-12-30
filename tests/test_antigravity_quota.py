@@ -1,6 +1,7 @@
 import importlib.util
 import json
 import os
+import shutil
 import socket
 import subprocess
 import tempfile
@@ -75,19 +76,30 @@ class TestAntigravityQuotaExtensionAndDoctor(unittest.TestCase):
 
             port = _free_port()
             token = "test-bearer-123"
-            env = {
-                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-                "HOME": tmp,
-                "OPENCHAMBER_SERVICE_PORT": str(port),
-                "OPENCHAMBER_SERVICE_TOKEN": token,
-                "AGY_ACCOUNTS_PATH": str(acct_path),
-            }
-            proc = subprocess.Popen(["node", str(EXT_MAIN)], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            env = dict(os.environ)
+            env.update(
+                {
+                    "OPENCHAMBER_SERVICE_PORT": str(port),
+                    "OPENCHAMBER_SERVICE_TOKEN": token,
+                    "AGY_ACCOUNTS_PATH": str(acct_path),
+                }
+            )
+            node = shutil.which("node")
+            if not node:
+                self.skipTest("node executable not found on PATH (extension requires Node.js >= 22)")
+            proc = subprocess.Popen(
+                [node, str(EXT_MAIN)],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
             opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
             try:
                 # Wait for /health
                 ready = False
-                for _ in range(40):
+                deadline = time.monotonic() + 15.0
+                while time.monotonic() < deadline and proc.poll() is None:
                     try:
                         req = urllib.request.Request(
                             f"http://127.0.0.1:{port}/health",
@@ -99,7 +111,14 @@ class TestAntigravityQuotaExtensionAndDoctor(unittest.TestCase):
                                 break
                     except Exception:
                         time.sleep(0.05)
-                self.assertTrue(ready, "extension service did not become healthy")
+                if not ready:
+                    stderr = ""
+                    if proc.poll() is not None:
+                        _, stderr = proc.communicate(timeout=2)
+                    self.fail(
+                        "extension service did not become healthy "
+                        f"(exit={proc.poll()}, stderr={stderr[-500:]!r})"
+                    )
 
                 # Unauthorized request must return 401
                 with self.assertRaises(urllib.error.HTTPError) as ctx:
@@ -135,6 +154,10 @@ class TestAntigravityQuotaExtensionAndDoctor(unittest.TestCase):
                     proc.wait(timeout=3)
                 except subprocess.TimeoutExpired:
                     proc.kill()
+                    proc.wait(timeout=3)
+                for pipe in (proc.stdout, proc.stderr):
+                    if pipe is not None:
+                        pipe.close()
 
     def test_doctor_check_antigravity_quota(self) -> None:
         doctor = _load_doctor()

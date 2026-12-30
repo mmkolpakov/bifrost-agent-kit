@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
 import json
 import os
@@ -1489,9 +1490,14 @@ class TestMegaSessionTimeoutsAndQuorum(unittest.TestCase):
             db_p = Path(tmp) / "logs.db"
             ev_p = Path(tmp) / "events.jsonl"
             con = sqlite3.connect(str(db_p))
-            con.execute("CREATE TABLE logs (timestamp TEXT, model TEXT, cost REAL)")
+            con.execute("CREATE TABLE logs (timestamp TEXT, model TEXT, cost REAL, user_agent TEXT)")
             now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-            con.execute("INSERT INTO logs VALUES (?, ?, ?)", (now_iso, None, 5.25))
+            con.execute(
+                "INSERT INTO logs VALUES (?, ?, ?, ?)",
+                (now_iso, None, 5.25, f"bifrost-mcp/{mcp_server.SERVER_VERSION} role=critic transport=mcp-stdio"),
+            )
+            # Unrelated gateway traffic (e.g. OpenChamber sessions) must NOT consume the MCP budget
+            con.execute("INSERT INTO logs VALUES (?, ?, ?, ?)", (now_iso, "claude-opus-5-6", 900.0, "opencode/latest/2.7.0/cli"))
             con.commit()
             con.close()
 
@@ -1520,6 +1526,20 @@ class TestMegaSessionTimeoutsAndQuorum(unittest.TestCase):
             self.assertFalse(mcp_server._is_transient_fallback_error(mcp_server.BudgetExceededError("cap")))
             ev_lines = [json.loads(l) for l in ev_p.read_text(encoding="utf-8").splitlines() if l.strip()]
             self.assertEqual(ev_lines[-1]["event"], "budget_paused")
+
+            # Non-MCP gateway spend above the cap alone must NOT pause the MCP budget
+            other_db = Path(tmp) / "other_clients.db"
+            con = sqlite3.connect(str(other_db))
+            con.execute("CREATE TABLE logs (timestamp TEXT, model TEXT, cost REAL, user_agent TEXT)")
+            con.execute("INSERT INTO logs VALUES (?, ?, ?, ?)", (now_iso, "claude-opus-5-6", 900.0, "opencode/latest/2.7.0/cli"))
+            con.commit()
+            con.close()
+            with mock.patch.dict(
+                os.environ,
+                {"BIFROST_LOGS_DB_PATH": str(other_db), "BIFROST_MCP_DAILY_BUDGET_USD": "5.0"},
+                clear=False,
+            ):
+                mcp_server._check_daily_budget_guard("architect", "gw-anthropic/claude-opus-5-6")
 
             # $0-quota / local providers must remain callable even when paid rolling 24h spend >= cap
             with mock.patch.dict(
@@ -1986,7 +2006,7 @@ class TestMegaSessionTimeoutsAndQuorum(unittest.TestCase):
             # v2.3.1: recent 401/402/403 auth/billing errors in logs.db (even n=1, skipping cancelled/502 & old schemas)
             import sqlite3
             db_path = td / "logs.db"
-            with sqlite3.connect(str(db_path)) as conn:
+            with contextlib.closing(sqlite3.connect(str(db_path))) as conn:
                 conn.execute(
                     "CREATE TABLE logs (timestamp TEXT, provider TEXT, status TEXT, error_details TEXT)"
                 )
@@ -2002,14 +2022,16 @@ class TestMegaSessionTimeoutsAndQuorum(unittest.TestCase):
                     "INSERT INTO logs VALUES (datetime('now', '-10 minutes'), 'quanteex', 'cancelled', ?)",
                     (json.dumps({"status_code": 401}),),
                 )
+                conn.commit()
             auth_warns = doctor.check_recent_auth_billing_errors(str(db_path), hours=24)
             self.assertEqual(len(auth_warns), 1)
             self.assertIn("byesu HTTP 402 x1", auth_warns[0])
 
             # Missing error_details/status_code column silently skips without crashing
             old_db = td / "old_logs.db"
-            with sqlite3.connect(str(old_db)) as conn:
+            with contextlib.closing(sqlite3.connect(str(old_db))) as conn:
                 conn.execute("CREATE TABLE logs (timestamp TEXT, provider TEXT, status TEXT)")
+                conn.commit()
             self.assertEqual(doctor.check_recent_auth_billing_errors(str(old_db), hours=24), [])
 
             # v2.4.0: high-output models (>131072) and future Haiku models must NOT be self-blocked
