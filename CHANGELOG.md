@@ -2,6 +2,12 @@
 
 All notable changes to `bifrost-agent-kit` are documented in this file.
 
+## [2.5.4] - 2026-12-31
+
+### Added
+- **Guardrail §7 "Anti-Slop Execution Discipline (1 Author, Raw Artifacts Down, Honest Checks)"** in `presets/skills/AGENTS-skills-guardrail.md`: one author per cohesive feature/UI, summaries UP only / raw artifacts DOWN (no telephone-game briefs), offline `agent-roast` test-tampering check, UI skills (`layout-composition`, `react-state-and-effects`, `deslopping`) + `1440`/`390` screenshot gate, and targeted independent Disprover (`reviewer` role).
+- **Lead brief template** updated with the streamlined 1-author / raw-artifacts-down / `agent-roast` / `claude-fable-5-2` Disprover rules and ≤`$6.60/day` paid budget guidance; covered by `tests/test_templates.py`.
+
 ## [2.5.3] - 2026-12-31
 
 ### Added

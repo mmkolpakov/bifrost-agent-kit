@@ -37,6 +37,12 @@ class TestLeadBriefTemplate(unittest.TestCase):
         self.assertIn("## Divergence sweep", self.text)
         self.assertIn("divergence-sweep", self.text)
 
+    def test_anti_slop_pipeline_rules(self) -> None:
+        self.assertIn("1 автор на цельную фичу/UI", self.text)
+        self.assertIn("Резюме наверх — можно, резюме вниз — никогда", self.text)
+        self.assertIn("agent-roast", self.text)
+        self.assertIn("claude-fable-5-2", self.text)
+
 
 class TestDivergenceSweepSkill(unittest.TestCase):
     SKILL = os.path.join(REPO_ROOT, "skills", "divergence-sweep", "SKILL.md")

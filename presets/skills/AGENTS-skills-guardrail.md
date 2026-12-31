@@ -36,3 +36,9 @@
 - **No single-context framing for open decisions:** before a design, layout, architecture, API, copy or strategy choice — and after any rejected acceptance — widen the option space with a cheap fan-out: several orthogonal lenses × several cheap heterogeneous models (`ask_model` / `compare_models`), each asked for *different concrete* options with real references, never «evaluate this».
 - **Diversity first, then selection:** dedupe/cluster the candidates, verify the cited references against real sources, and let a ranker that is not the author (and not the Lead who wrote the brief) pick. Record the sweep and the chosen option in `lead.decisions`.
 - See the `divergence-sweep` skill for the concrete procedure and the cheap model pool.
+
+### 7. Anti-Slop Execution Discipline (1 Author, Raw Artifacts Down, Honest Checks)
+- **One author per cohesive feature/UI:** do not fragment a single page, screen, or tightly coupled module across multiple workers; use parallel workers only for genuinely independent tracks/repos or read-only research.
+- **Summaries UP only, raw artifacts DOWN:** never delegate via lossy prose rewrites ("telephone game"). Pass raw files, line ranges, screenshots, live URLs, and a short Markdown spec down to the implementing agent.
+- **Anti-tamper & anti-slop checks:** before acceptance, run an offline check-weakening detector (`agent-roast`) so green builds cannot be achieved by deleting/weakening tests, assertions, or gates; for React/UI work, apply the `layout-composition`, `react-state-and-effects`, and `deslopping` skills plus real desktop/mobile screenshots (`1440`/`390`) and accessibility checks.
+- **Targeted independent Disprover:** run a single strong independent reviewer (e.g. `reviewer` role) on the final diff after deterministic checks pass, rather than stacking extra prose gates or custom JSON schemas.
