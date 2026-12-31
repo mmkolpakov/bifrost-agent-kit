@@ -33,6 +33,32 @@ class TestLeadBriefTemplate(unittest.TestCase):
         self.assertIn("lead.digest", self.text)
         self.assertIn("lead.team", self.text)
 
+    def test_divergence_sweep_section(self) -> None:
+        self.assertIn("## Divergence sweep", self.text)
+        self.assertIn("divergence-sweep", self.text)
+
+
+class TestDivergenceSweepSkill(unittest.TestCase):
+    SKILL = os.path.join(REPO_ROOT, "skills", "divergence-sweep", "SKILL.md")
+
+    def setUp(self) -> None:
+        with open(self.SKILL, encoding="utf-8") as fh:
+            self.text = fh.read()
+
+    def test_skill_exists(self) -> None:
+        self.assertTrue(os.path.isfile(self.SKILL))
+
+    def test_frontmatter(self) -> None:
+        self.assertTrue(self.text.startswith("---\n"))
+        self.assertIn("name: divergence-sweep", self.text)
+        self.assertIn("description:", self.text)
+
+    def test_procedure_present(self) -> None:
+        self.assertIn("lens", self.text)
+        self.assertIn("ask_model", self.text)
+        self.assertIn("compare_models", self.text)
+        self.assertIn("lead.decisions", self.text)
+
 
 if __name__ == "__main__":
     unittest.main()

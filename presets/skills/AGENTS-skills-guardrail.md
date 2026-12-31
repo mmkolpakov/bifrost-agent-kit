@@ -31,3 +31,8 @@
 
 ### 5. Blind Consumer Matrix & 3-Plane Isolation
 - **Blind to Author ≠ Blind to World:** keep **Policy Plane** (immutable rules), **World Grounding Plane** (retrieved standards/docs/logs — mandatory before blind critique, else `INSUFFICIENT_GROUNDING`), and **Author Plane** (chat history/excuses — stripped in blind review packs) orthogonal. `synthetic_audience` panels stay capped at `OBSERVED` (never `PROVEN`/`GO`).
+
+### 6. Divergence Before Commitment (cheap sweep)
+- **No single-context framing for open decisions:** before a design, layout, architecture, API, copy or strategy choice — and after any rejected acceptance — widen the option space with a cheap fan-out: several orthogonal lenses × several cheap heterogeneous models (`ask_model` / `compare_models`), each asked for *different concrete* options with real references, never «evaluate this».
+- **Diversity first, then selection:** dedupe/cluster the candidates, verify the cited references against real sources, and let a ranker that is not the author (and not the Lead who wrote the brief) pick. Record the sweep and the chosen option in `lead.decisions`.
+- See the `divergence-sweep` skill for the concrete procedure and the cheap model pool.

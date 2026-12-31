@@ -2,6 +2,13 @@
 
 All notable changes to `bifrost-agent-kit` are documented in this file.
 
+## [2.5.3] - 2026-12-31
+
+### Added
+- **`divergence-sweep` skill (`skills/divergence-sweep/SKILL.md`):** cheap wide fan-out of several heterogeneous cheap models over orthogonal lenses before committing to a design/layout/architecture/API/copy/strategy decision (or after a rejected acceptance) — dedupe, verify references, independent ranking, and record in `lead.decisions`.
+- **Guardrail §6 "Divergence Before Commitment (cheap sweep)"** in `presets/skills/AGENTS-skills-guardrail.md` (propagated to all clients by `sync-ai-policy`).
+- **Lead brief template** gains a `## Divergence sweep (перед решением)` section.
+
 ## [2.5.2] - 2026-12-31
 
 ### Added
