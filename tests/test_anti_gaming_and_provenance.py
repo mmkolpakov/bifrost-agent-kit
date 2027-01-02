@@ -572,6 +572,8 @@ class TestAntiGamingAndProvenance(unittest.TestCase):
 
         # 2) oauth-token-broker: refuses non-loopback host, handles RqUID + expires_at(ms), and token-file JWT exp
         self.assertEqual(brk.main(["--host", "0.0.0.0", "--config", "/nonexistent.json"]), 2)
+        http_mcp = _load_script("bifrost_mcp_http_loopback", "scripts/bifrost-mcp-http.py")
+        self.assertEqual(http_mcp.main(["--host", "0.0.0.0"]), 2)
 
         seen_headers: dict[str, str] = {}
         seen_body: list[str] = []

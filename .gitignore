@@ -7,6 +7,8 @@
 *.db-shm
 .backup.lock
 .claude/
+.ai/
+.pytest_cache/
 __pycache__/
 *.pyc
 .DS_Store

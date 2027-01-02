@@ -19,6 +19,17 @@ from pathlib import Path
 from typing import Any
 
 
+_LOOPBACK_HOSTS = {"127.0.0.1", "::1", "localhost"}
+
+
+def _validate_loopback_host(host: str) -> None:
+    if str(host).strip().lower() not in _LOOPBACK_HOSTS:
+        raise ValueError(
+            f"bifrost-mcp-http refuses non-loopback bind host {host!r} "
+            f"(allowed: {', '.join(sorted(_LOOPBACK_HOSTS))})."
+        )
+
+
 def _load_core_server():
     here = Path(__file__).resolve().parent
     core_path = here / "bifrost-mcp-server.py"
@@ -34,6 +45,7 @@ def _load_core_server():
 
 
 def build_fastmcp_server(*, host: str = "127.0.0.1", port: int = 8089):
+    _validate_loopback_host(host)
     try:
         from mcp.server.fastmcp import FastMCP  # type: ignore[import-not-found]
     except ImportError as exc:
@@ -136,6 +148,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--host", default=os.environ.get("BIFROST_MCP_HTTP_HOST", "127.0.0.1"))
     parser.add_argument("--port", type=int, default=int(os.environ.get("BIFROST_MCP_HTTP_PORT", "8089")))
     args = parser.parse_args(argv)
+    try:
+        _validate_loopback_host(args.host)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
     try:
         app = build_fastmcp_server(host=args.host, port=args.port)
     except RuntimeError as exc:

@@ -63,6 +63,28 @@ REASONING_DESCRIPTIONS = {
 }
 
 
+def _active_degraded(
+    raw_models: list[dict[str, Any]],
+    store: dict[str, Any],
+    *,
+    now_ts: float | None = None,
+) -> set[str]:
+    """Return currently degraded slugs from the health store for visible models."""
+    entries = store.get("entries") if isinstance(store, dict) else {}
+    if not isinstance(entries, dict):
+        entries = {}
+    out: set[str] = set()
+    for item in raw_models:
+        slug = str((item or {}).get("id") or (item or {}).get("slug") or "").strip()
+        if not slug:
+            continue
+        entry = entries.get(slug)
+        status = effective_status(entry, now_ts=now_ts)[0]
+        if status == "degraded":
+            out.add(slug)
+    return out
+
+
 def _provider_badge(provider: str) -> str:
     if not provider:
         return "B"
@@ -520,16 +542,9 @@ def main() -> int:
 
     raw_models = data.get("data") or data.get("models") or []
     health_store = load_health(args.health)
+    now = time.time()
 
-    def _active_degraded(store: dict[str, Any]) -> set[str]:
-        out: set[str] = set()
-        for item in raw_models:
-            slug = str((item or {}).get("id") or (item or {}).get("slug") or "").strip()
-            if slug and effective_status(store, slug)[0] == "degraded":
-                out.add(slug)
-        return out
-
-    prev_degraded |= _active_degraded(health_store)
+    prev_degraded |= _active_degraded(raw_models, health_store, now_ts=now)
     if args.from_logs:
         ingest_from_logs(health_store, args.logs_db)
         save_health(health_store, args.health)
@@ -557,7 +572,7 @@ def main() -> int:
         atomic_write_json(out_path, new_payload)
 
     if args.notify:
-        curr_degraded = _active_degraded(health_store)
+        curr_degraded = _active_degraded(raw_models, health_store, now_ts=now)
         newly_down = sorted(curr_degraded - prev_degraded)
         newly_up = sorted(prev_degraded - curr_degraded)
         if newly_down or newly_up:

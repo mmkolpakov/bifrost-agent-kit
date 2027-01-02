@@ -71,6 +71,8 @@ class TestAdaptiveHealth(unittest.TestCase):
                 [
                     ("prov-a", "bad-model", "responses", "error", '{"status_code":503}', "2026-12-22 01:00:00"),
                     ("prov-a", "bad-model", "responses", "error", '{"status_code":503}', "2026-12-22 01:05:00"),
+                    ("prov-a", "old-offset", "responses", "error", '{"status_code":503}', "2026-12-21T22:30:00+03:00"),
+                    ("prov-a", "old-offset", "responses", "error", '{"status_code":503}', "2026-12-21T22:35:00+03:00"),
                     ("prov-a", "good-model", "responses", "error", '{"status_code":503}', "2026-12-22 01:00:00"),
                     ("prov-a", "good-model", "responses", "success", "", "2026-12-22 01:10:00"),
                 ],
@@ -84,6 +86,7 @@ class TestAdaptiveHealth(unittest.TestCase):
             self.assertEqual(n, 2)
             self.assertEqual(store["entries"]["prov-a/bad-model"]["status"], "degraded")
             self.assertEqual(store["entries"]["prov-a/good-model"]["status"], "ok")
+            self.assertNotIn("prov-a/old-offset", store["entries"])
 
             # Models containing '/' (e.g. org/model) must keep their provider prefix (no cross-provider collision!)
             con = sqlite3.connect(db)
@@ -102,6 +105,20 @@ class TestAdaptiveHealth(unittest.TestCase):
             bifrost_health.ingest_from_logs(store2, db, lookback_hours=6.0, now_ts=now)
             self.assertEqual(store2["entries"]["prov-x/org/m1"]["status"], "degraded")
             self.assertEqual(store2["entries"]["prov-y/org/m1"]["status"], "ok")
+
+    def test_active_degraded_reads_model_entries(self) -> None:
+        raw_models = [{"id": "prov-a/model-1"}, {"id": "prov-a/model-2"}]
+        store = {
+            "schema_version": 1,
+            "entries": {
+                "prov-a/model-1": {"status": "degraded", "next_probe_at": 1_700_000_060.0},
+                "prov-a/model-2": {"status": "ok"},
+            },
+        }
+        self.assertEqual(
+            sync_codex_catalog._active_degraded(raw_models, store, now_ts=1_700_000_000.0),
+            {"prov-a/model-1"},
+        )
 
     def test_rejects_unsupported_future_health_schema(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

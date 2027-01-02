@@ -134,8 +134,8 @@ def load_rows(
             """
             SELECT provider, model, status, latency, token_usage
             FROM logs
-            WHERE object_type != 'list' AND model != '' AND timestamp >= ?
-            ORDER BY timestamp ASC
+            WHERE object_type != 'list' AND model != '' AND datetime(timestamp) >= datetime(?)
+            ORDER BY datetime(timestamp) ASC
             """,
             (cutoff,),
         ).fetchall()

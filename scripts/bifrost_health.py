@@ -276,8 +276,8 @@ def ingest_from_logs(
             """
             SELECT provider, model, status, COALESCE(error_details, ''), timestamp
             FROM logs
-            WHERE object_type != 'list' AND model != '' AND timestamp >= ?
-            ORDER BY timestamp ASC
+            WHERE object_type != 'list' AND model != '' AND datetime(timestamp) >= datetime(?)
+            ORDER BY datetime(timestamp) ASC
             """,
             (cutoff,),
         ).fetchall()

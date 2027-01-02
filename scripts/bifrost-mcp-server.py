@@ -151,7 +151,7 @@ CHAT_PROVIDERS = {
 }
 
 SERVER_NAME = "bifrost-models"
-SERVER_VERSION = "2.5.4"
+SERVER_VERSION = "2.5.5"
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
 DEFAULT_DETACH_AFTER_S = 230.0
 MAX_DETACH_AFTER_S = 290.0
@@ -3049,7 +3049,7 @@ def tool_bifrost_status(args: dict[str, Any]) -> str:
             rows = conn.execute(
                 "SELECT provider, model, COUNT(*), COALESCE(SUM(prompt_tokens), 0), "
                 "COALESCE(SUM(cached_read_tokens), 0), COALESCE(SUM(completion_tokens), 0), COALESCE(SUM(cost), 0.0) "
-                "FROM logs WHERE model != '' AND timestamp >= datetime('now', ?) "
+                "FROM logs WHERE model != '' AND datetime(timestamp) >= datetime('now', ?) "
                 "GROUP BY provider, model ORDER BY COUNT(*) DESC LIMIT 20",
                 (f"-{days} days",),
             ).fetchall()
@@ -3073,7 +3073,7 @@ def tool_bifrost_status(args: dict[str, Any]) -> str:
             t_expr = "tool_call_names" if has_tools_col else "''"
             rrows = conn.execute(
                 f"SELECT provider, model, user_agent, status, stop_reason, latency, prompt_tokens, cached_read_tokens, cost, {t_expr} "
-                "FROM logs WHERE model != '' AND timestamp >= datetime('now', ?)",
+                "FROM logs WHERE model != '' AND datetime(timestamp) >= datetime('now', ?)",
                 (f"-{days} days",),
             ).fetchall()
 

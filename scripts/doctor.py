@@ -410,7 +410,7 @@ def evaluate_slo_window(
         ua_expr = "user_agent" if "user_agent" in cols else "''"
         rows = conn.execute(
             f"SELECT provider, model, status, stop_reason, latency, prompt_tokens, cached_read_tokens, cost, {ua_expr} "
-            "FROM logs WHERE model != '' AND timestamp >= datetime('now', ?)",
+            "FROM logs WHERE model != '' AND datetime(timestamp) >= datetime('now', ?)",
             (f"-{max(1, int(hours))} hours",),
         ).fetchall()
 
@@ -720,7 +720,7 @@ def main(argv: list[str] | None = None) -> int:
                     "COALESCE(SUM(prompt_tokens), 0), COALESCE(SUM(cached_read_tokens), 0), "
                     "COALESCE(SUM(cost), 0.0) "
                     "FROM logs WHERE model != '' AND status='success' "
-                    "AND timestamp >= datetime('now', '-7 days') "
+                    "AND datetime(timestamp) >= datetime('now', '-7 days') "
                     "GROUP BY provider, model ORDER BY COUNT(*) DESC LIMIT 12"
                 ).fetchall()
                 mcp_rows = conn.execute(
@@ -729,12 +729,12 @@ def main(argv: list[str] | None = None) -> int:
                     "COALESCE(SUM(cost), 0.0) "
                     "FROM logs WHERE model != '' AND status='success' "
                     "AND user_agent LIKE 'bifrost-mcp/%' "
-                    "AND timestamp >= datetime('now', '-7 days') "
+                    "AND datetime(timestamp) >= datetime('now', '-7 days') "
                     "GROUP BY provider, model ORDER BY COUNT(*) DESC LIMIT 8"
                 ).fetchall()
                 total_usd_row = conn.execute(
                     "SELECT COALESCE(SUM(cost), 0.0) FROM logs "
-                    "WHERE model != '' AND timestamp >= datetime('now', '-7 days')"
+                    "WHERE model != '' AND datetime(timestamp) >= datetime('now', '-7 days')"
                 ).fetchone()
             total_7d_usd = float(total_usd_row[0]) if total_usd_row else 0.0
             if rows:

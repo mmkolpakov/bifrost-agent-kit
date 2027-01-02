@@ -2,6 +2,21 @@
 
 All notable changes to `bifrost-agent-kit` are documented in this file.
 
+## [2.5.5] - 2027-01-02
+
+### Fixed
+- **Timezone-safe SQLite timestamp filtering (`bifrost-mcp-server.py`, `bifrost_health.py`, `bifrost_profiles.py`, `doctor.py`):** normalized `timestamp` comparisons through SQLite `datetime(...)` so ISO-8601 timestamps carrying UTC offsets (e.g. `+03:00`) are accurately windowed instead of compared lexicographically.
+- **Loopback-only HTTP MCP bind guard (`scripts/bifrost-mcp-http.py`):** `build_fastmcp_server` and `main` now reject non-loopback `--host` values (allowing only `127.0.0.1`, `::1`, `localhost`) with exit code `2`.
+- **Degraded model detection in catalog sync (`scripts/sync-codex-catalog.py`):** `_active_degraded` now reads per-slug records from `store["entries"]` with a consistent `now_ts`, fixing degraded/recovery notifications.
+- **Principles-only Guardrail §7 & fail-closed Disprover fallback (`presets/skills/AGENTS-skills-guardrail.md`):** aligned §7 with §1 policy layering and required fail-closed cross-family fallback or `DEFER` when the primary Disprover is unavailable.
+- **Metadata & git hygiene:** synced `pyproject.toml` and `SERVER_VERSION` to `2.5.5` and ignored local `.ai/` workspace state.
+
+### Rollup since v2.5.0 (`2.5.1` – `2.5.4`)
+- Capability routing tags in health/catalog tooling (`2.5.1`).
+- OpenChamber Lead brief template with mandatory verifier gate and `bifrost-profiles` (`logs.db` latency/cache/error profiler) (`2.5.2`).
+- `divergence-sweep` skill and Guardrail §6 cheap multi-model fan-out (`2.5.3`).
+- Guardrail §7 Anti-Slop Execution Discipline (1 author, raw artifacts down, test-tamper checks, independent Disprover) (`2.5.4`).
+
 ## [2.5.4] - 2026-12-31
 
 ### Added

@@ -106,10 +106,11 @@ class TestLogsDb(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.db = os.path.join(self.tmp.name, "logs.db")
-        self.now = dt.datetime(2026, 12, 31, 0, 0, tzinfo=dt.timezone.utc)
+        self.now = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
         recent = self.now - dt.timedelta(hours=1)
         recent2 = self.now - dt.timedelta(hours=2)
         old = self.now - dt.timedelta(hours=48)
+        old_with_offset = (self.now - dt.timedelta(hours=25)).astimezone(dt.timezone(dt.timedelta(hours=3)))
         _make_db(
             self.db,
             [
@@ -121,6 +122,7 @@ class TestLogsDb(unittest.TestCase):
                 ("prov-a", "", "success", 10.0, _usage(10, 0), "responses", _ts(recent)),
                 ("prov-a", "m1", "success", 5000.0, _usage(9999, 0), "responses", _ts(old)),
                 ("prov-b", "m2", "success", 40.0, "", "responses", _ts(recent)),
+                ("prov-c", "m3", "success", 70.0, "", "responses", old_with_offset.isoformat()),
             ],
         )
 
@@ -129,6 +131,7 @@ class TestLogsDb(unittest.TestCase):
         pairs = sorted((r[0], r[1]) for r in rows)
         self.assertEqual(pairs.count(("prov-a", "m1")), 4)
         self.assertEqual(pairs.count(("prov-b", "m2")), 1)
+        self.assertNotIn(("prov-c", "m3"), pairs)
         self.assertNotIn(("prov-a", ""), pairs)
 
     def test_load_rows_missing_db(self) -> None:
