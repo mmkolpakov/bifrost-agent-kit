@@ -2,6 +2,16 @@
 
 All notable changes to `bifrost-agent-kit` are documented in this file.
 
+## [2.5.6] - 2027-01-02
+
+### Added
+- **`prior-art-and-fail-closed` skill (`skills/prior-art-and-fail-closed/SKILL.md`):** enforces `WRAP_THIN` vs `KEEP_CUSTOM` prior-art reuse with outbound-compatible SPDX checks (including dual-license election, `CC0-1.0`/`Unlicense`, and fail-closed rejection of `UNKNOWN`/copyleft/NC licenses), fail-closed secret/config validation (rejecting empty, whitespace, `${VAR}`, and placeholder secrets), and honest degradation (`abstain`/`null` instead of hash/regex/in-memory theater), with an anti-rationalization table.
+
+### Changed
+- **Hardened `model-council` skill (`skills/model-council/SKILL.md`):** added router exclusion rules in YAML frontmatter, MCP prerequisites and fail-closed degradation (`DEFER`/`UNVERIFIED`), `>=2` independent model-family quorum enforcement backed by persisted `receipt/v1` records, secret/PII exclusion before `cache_prefix_files`, and an anti-rationalization table.
+- **OpenChamber Lead brief template (`presets/openchamber/lead-brief.md`):** switched default `reviewer` guidance from costly `claude-fable-5-2` to `byesu-anthropic/claude-opus-5-6` in an isolated subagent/`thread_id` sharing warm `cache_prefix_files` (`$0.002/1M` cache read) without polluting author scope.
+- Added contract tests for all bundled skills in `tests/test_templates.py` and updated `README.md`.
+
 ## [2.5.5] - 2027-01-02
 
 ### Fixed

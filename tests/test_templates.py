@@ -41,7 +41,8 @@ class TestLeadBriefTemplate(unittest.TestCase):
         self.assertIn("1 автор на цельную фичу/UI", self.text)
         self.assertIn("Резюме наверх — можно, резюме вниз — никогда", self.text)
         self.assertIn("agent-roast", self.text)
-        self.assertIn("claude-fable-5-2", self.text)
+        self.assertIn("byesu-anthropic/claude-opus-5-6", self.text)
+        self.assertIn("cache_prefix_files", self.text)
 
 
 class TestDivergenceSweepSkill(unittest.TestCase):
@@ -64,6 +65,27 @@ class TestDivergenceSweepSkill(unittest.TestCase):
         self.assertIn("ask_model", self.text)
         self.assertIn("compare_models", self.text)
         self.assertIn("lead.decisions", self.text)
+
+
+class TestBundledSkillsContract(unittest.TestCase):
+    SKILLS = (
+        ("divergence-sweep", ("## When to use", "## Procedure", "## Anti-patterns")),
+        ("model-council", ("## Prerequisites & Fail-Closed Degradation", "## When NOT to use", "## Core Procedure", "## Anti-Rationalizations")),
+        ("prior-art-and-fail-closed", ("## When to use", "## When NOT to use", "WRAP_THIN", "## Anti-Rationalizations")),
+    )
+
+    def test_all_bundled_skills_follow_2027_contract(self) -> None:
+        for name, required_markers in self.SKILLS:
+            path = os.path.join(REPO_ROOT, "skills", name, "SKILL.md")
+            self.assertTrue(os.path.isfile(path), f"Missing {path}")
+            with open(path, encoding="utf-8") as fh:
+                text = fh.read()
+            self.assertTrue(text.startswith("---\n"), name)
+            self.assertIn(f"name: {name}", text)
+            self.assertIn("description:", text)
+            self.assertLess(len(text.splitlines()), 120, f"{name} exceeded concise budget")
+            for marker in required_markers:
+                self.assertIn(marker, text, f"{name} missing {marker}")
 
 
 if __name__ == "__main__":

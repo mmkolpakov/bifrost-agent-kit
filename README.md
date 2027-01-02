@@ -86,7 +86,7 @@ Merge the per-client snippets directly, or use an OSS cross-agent setup tool suc
 | `bifrost/` | Gateway config template and `NO_PROXY` launcher script |
 | `presets/` | Vendor-neutral protocol templates, domain MCP presets (`presets/mcp/`), review guardrail preset, and the OpenChamber Lead charter template (`presets/openchamber/lead-brief.md`) |
 | `examples/` | Generic and named provider templates, replaceable gateway configs (`examples/gateways/`), workstation policy profile, starter policy, `roles.json`, Promptfoo evals, and MCP/sleep-loop recipes (`examples/recipes/sleep-loop-worker.sh`) |
-| `skills/` | Portable `agentskills.io` skill (`skills/model-council/SKILL.md`) for multi-family council & prompt-cache discipline |
+| `skills/` | Portable `agentskills.io` skills (`model-council`, `divergence-sweep`, `prior-art-and-fail-closed`) for cross-family Disprover reviews, cheap option fan-out, permissive prior-art reuse, and fail-closed degradation |
 | `clients/` | Per-client configuration snippets and wrappers (`codex`, `claude-code`, `qwen-code`, `opencode`, `antigravity`) |
 | `scripts/` | Stdlib Python tools (`bifrost-mcp-server`, `bifrost-mcp-http`, `oauth-token-broker`, `probe-models`, `bifrost_health`, `bifrost_profiles`, `sync-codex-catalog`, `sync-roles`, `sync-ai-policy`, `doctor`) |
 | `systemd/` | User service and catalog sync timer templates |
